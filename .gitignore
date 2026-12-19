@@ -1,0 +1,19 @@
+# Its memory. It fills through real use and is personal; never commit it.
+data/
+
+# Models, downloaded by you.
+models/
+*.gguf
+*.onnx
+*.pt
+*.safetensors
+
+# Sound recordings.
+*.wav
+*.mp3
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/

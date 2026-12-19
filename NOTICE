@@ -1,0 +1,20 @@
+Iris Nyrel
+Copyright 2026 Naveen Kumar Palani
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+Included in this repository
+---------------------------
+nyrel/voice/_kokoro/   Kokoro's model definition, version 0.9.4, Copyright hexgrad, Apache-2.0.
+                       See the LICENSE and NOTICE in that folder.
+
+Downloaded by the user, not included
+------------------------------------
+Qwen3-8B                                    Apache-2.0   Alibaba Cloud
+Kokoro-82M (voice weights)                  Apache-2.0   hexgrad
+sentence-transformers/nli-mpnet-base-v2     Apache-2.0
+Whisper base.en (through whisper.cpp)       MIT          OpenAI
+Silero VAD                                  MIT          Silero Team
+
+Python packages in requirements.txt are installed by the user under their own licences. No package
+declaring the GPL or LGPL is required.

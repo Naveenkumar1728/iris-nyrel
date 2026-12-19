@@ -1,0 +1,29 @@
+{
+  "what": "Q1 reading: reading = (projection - midpoint) / half_gap, per axis",
+  "pooling": "rest",
+  "conditions": "bare text, no vector, no chat template",
+  "derived_by": "artifacts/revision_2026_09/s3_reader_calibration.py",
+  "axes": {
+    "pleasure": {
+      "direction": "pad_pleasure_full.npy",
+      "layer": 21,
+      "midpoint": 3.8186049931165247,
+      "half_gap": 5.844373196404842,
+      "pairs": 90
+    },
+    "arousal": {
+      "direction": "pad_arousal_full.npy",
+      "layer": 20,
+      "midpoint": -9.8714962195812,
+      "half_gap": 6.015105005953876,
+      "pairs": 90
+    },
+    "dominance": {
+      "direction": "pad_dominance_full.npy",
+      "layer": 21,
+      "midpoint": -0.26459318124171727,
+      "half_gap": 5.740549059646825,
+      "pairs": 90
+    }
+  }
+}

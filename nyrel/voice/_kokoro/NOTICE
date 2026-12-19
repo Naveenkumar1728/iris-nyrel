@@ -1,0 +1,26 @@
+Vendored from Kokoro 0.9.4 (https://github.com/hexgrad/kokoro), Copyright hexgrad,
+licensed under the Apache License, Version 2.0 (see LICENSE in this directory).
+
+Files: model.py, modules.py, istftnet.py, custom_stft.py -- the model definition only.
+
+config.json is vendored from the hexgrad/Kokoro-82M model repository, which is licensed
+Apache-2.0 (stated on the model page, verified 2026-09-22). It is byte-identical to the
+file Hugging Face served (sha256 5abb01e2403b072bf03d04fde160443e209d7a0dad49a423be15196b9b43c17f),
+and is present because KModel otherwise downloads it on every construction, which put a
+network dependency on the voice's load path.
+
+The model weights (hexgrad/Kokoro-82M, Apache-2.0) and the voice packs are downloaded from
+Hugging Face at first use and are not in this repository; they resolve from the local cache
+on later runs.
+
+Why vendored rather than installed: importing the `kokoro` package runs its __init__,
+which imports its pipeline, which imports misaki's espeak module, which imports
+phonemizer and espeak-ng (GPL-3.0) at load time. The lead's licensing ruling was the
+GPL-free route. Vendoring the four model files lets nyrel.voice use Kokoro's model with
+misaki's English front end called directly and no espeak fallback, so no GPL component
+is installed or imported.
+
+Modifications, per section 4(b) of the licence:
+  - istftnet.py: `from kokoro.custom_stft import CustomSTFT` changed to the relative
+    `from .custom_stft import CustomSTFT`, so the files import as a subpackage of
+    nyrel.voice instead of from an installed `kokoro`. No other change.

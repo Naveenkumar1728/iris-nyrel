@@ -1,0 +1,894 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Iris Nyrel</title>
+<style>
+:root{
+  /* Presentation values only. No computational consumer anywhere in nyrel/. */
+  --ground:#07090c; --ink:#d8c9ae; --dim:#6a5f4d; --faint:#2a2318; --panel:#0e1116;
+  --amber:#d9a441; --amber-dim:#8a6a2c; --cool:#7fa8d6;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--ground);color:var(--ink);
+  font:12px/1.4 ui-monospace,"SF Mono",Menlo,Consolas,monospace;overflow:hidden}
+#field{position:fixed;inset:0;cursor:grab}
+#field.drag{cursor:grabbing}
+
+/* ── the four corner readouts ─────────────────────────────────────────── */
+.rd{position:fixed;z-index:4;cursor:pointer;padding:12px 14px;
+  border:1px solid transparent;transition:border-color .25s,background .25s;
+  border-radius:3px;background:rgba(10,13,18,0)}
+.rd:hover{border-color:var(--faint);background:rgba(10,13,18,.5)}
+.rd.on{border-color:var(--amber-dim);background:rgba(10,13,18,.66)}
+.rd .lab{font-size:9px;letter-spacing:.2em;text-transform:uppercase;
+  color:var(--dim);white-space:nowrap;margin-bottom:8px;transition:color .25s}
+.rd:hover .lab,.rd.on .lab{color:var(--amber)}
+.rd .val{font-size:10.5px;letter-spacing:.08em;color:var(--dim);margin-top:7px;
+  white-space:nowrap}
+.rd canvas{display:block}
+#rd-pad{left:16px;top:82px}
+#rd-mem{right:16px;top:82px}
+#rd-state{left:16px}   /* bottom set from the orb in placeName() */
+#rd-conv{right:16px;bottom:16px}
+.rd.off{opacity:.4}
+
+/* ── QC delta waveform, along the top edge ────────────────────────────── */
+#wave{position:fixed;left:0;right:0;top:0;height:66px;z-index:3;
+  pointer-events:none}
+#wavelab{position:fixed;left:16px;top:8px;z-index:4;font-size:8px;
+  letter-spacing:.2em;text-transform:uppercase;color:var(--dim);
+  pointer-events:none}
+
+/* ── instance name, beside the orb ────────────────────────────────────── */
+/* The instance name is drawn on the canvas so it can overlap the mark and
+   share its glow, as the reference shows. This element is retained only as the
+   legend's anchor and renders nothing. */
+#name{display:none}
+
+/* ── expanded panel, anchored beside its own readout ──────────────────── */
+#panel{position:fixed;min-width:290px;max-width:400px;
+  background:rgba(12,15,20,.90);border:1px solid var(--faint);border-radius:4px;
+  padding:14px 16px;opacity:0;pointer-events:none;transition:opacity .18s;
+  box-shadow:0 18px 60px rgba(0,0,0,.75);z-index:6;backdrop-filter:blur(7px)}
+#panel.on{opacity:1;pointer-events:auto}
+#panel h3{margin:0 0 10px;font-size:9px;letter-spacing:.2em;
+  text-transform:uppercase;color:var(--amber);font-weight:400}
+#panel .row{display:flex;justify-content:space-between;gap:16px;padding:3px 0;
+  border-bottom:1px solid rgba(217,164,65,.07)}
+#panel .row b{font-weight:400;color:var(--dim)}
+#panel .note{margin-top:10px;color:var(--dim);font-size:9.5px;line-height:1.65}
+#panel canvas{margin-top:10px;width:100%;height:44px;display:block}
+#legend{position:fixed;z-index:3;pointer-events:none;color:var(--dim);
+  font-size:8px;letter-spacing:.15em;line-height:2.0;max-width:38vw}
+</style></head><body>
+<canvas id="field"></canvas>
+<canvas id="wave"></canvas>
+<div id="wavelab">qc delta</div>
+<div id="name"></div>
+<div id="rd-pad" class="rd" data-k="pad"><div class="lab">pad</div></div>
+<div id="rd-mem" class="rd" data-k="mem"><div class="lab">memory</div></div>
+<div id="rd-state" class="rd" data-k="state"><div class="lab">state</div></div>
+<div id="rd-conv" class="rd" data-k="conv"><div class="lab">convergence</div></div>
+<div id="legend"></div>
+<div id="panel"></div>
+
+<script>
+const C=document.getElementById('field'),X=C.getContext('2d');
+const WV=document.getElementById('wave'),WX=WV.getContext('2d');
+let S=null,W=0,H=0,T=0,DT=0,lastT=0,open=null,seen=-1,react=0,regions=[];
+let yaw=-0.62,pitch=0.30,dragging=false,px=0,py=0,spin=0;
+const YAW0=-0.62,PITCH0=0.30;
+
+// Frames actually drawn, reported to the server on each poll. Instrumentation
+// for the timing round, and it changes no drawing: a hidden or throttled tab
+// keeps POLLING while requestAnimationFrame never fires, so the poll count
+// cannot tell a rendering tab from a stopped one. Measured in the in-app
+// browser pane: document.hidden true, W=H=0, T frozen at 0, /state still being
+// fetched. Without this counter that tab would have supplied a clean-looking
+// condition C worth nothing at all.
+let frames=0;
+
+// ── auto-orbit: opt-in, for timing measurement only ──────────────────────
+// A human dragging the volume cannot be repeated across trials, so condition D
+// of the timing round cannot be a person. With ?autorbit=1 the camera follows a
+// fixed path instead, and D becomes "open the tab, touch nothing".
+//
+// Driven from WALL CLOCK, not from a per-frame increment, so it sweeps the same
+// angle in the same second at 60fps or 20fps and every trial orbits identically.
+const AUTORBIT=new URLSearchParams(location.search).get('autorbit')==='1';
+const AUTORBIT_YAW_RATE=0.50;        // rad/s -- a revolution every ~12.6s
+const AUTORBIT_PITCH_AMP=0.90;       // rad, inside the ±1.35 drag clamp
+const AUTORBIT_PITCH_PERIOD=17.0;    // s per pitch cycle
+
+// ── every animation rate here is PER SECOND, never per frame ─────────────
+// The timing round measured frame rate as a variable (34.3fps and 60.0fps on
+// the same condition), so any per-frame increment makes the animation a
+// function of the thing being measured. These are presentation smoothing
+// constants: none of them encodes a quantity, and none is read as data.
+const IDLE_SPIN_RATE=0.021;    // rad/s, the resting drift of the volume
+const HAZE_RISE=1.2;           // per second, region opacity fade-in
+const HAZE_FALL=0.9;           // per second, region opacity fade-out
+const REACT_DECAY=2.6;         // per second, exponential decay of the orb pulse
+
+function fit(){const d=devicePixelRatio||1;W=innerWidth;H=innerHeight;
+  C.width=W*d;C.height=H*d;C.style.width=W+'px';C.style.height=H+'px';
+  X.setTransform(d,0,0,d,0,0);
+  WV.width=W*d;WV.height=WAVE_H*d;WV.style.width=W+'px';WV.style.height=WAVE_H+'px';
+  WX.setTransform(d,0,0,d,0,0);
+  placeName();}
+addEventListener('resize',fit);
+
+C.addEventListener('pointerdown',e=>{dragging=true;px=e.clientX;py=e.clientY;
+  C.classList.add('drag');C.setPointerCapture(e.pointerId);});
+C.addEventListener('pointermove',e=>{if(!dragging)return;
+  yaw+=(e.clientX-px)*0.006; pitch+=(e.clientY-py)*0.005;
+  pitch=Math.max(-1.35,Math.min(1.35,pitch)); px=e.clientX;py=e.clientY;});
+addEventListener('pointerup',()=>{dragging=false;C.classList.remove('drag');});
+
+// ── the volume ────────────────────────────────────────────────────────────
+// A cylinder. Its axis is TIME (elapsed seconds from the first write), radius
+// from that axis is SELF-REFERENTIALITY (w=1 on the axis, w=0 at the outside),
+// angle around it is the PAD direction, colour is PAD.
+//
+// Radius is measured from a LINE, not a point, so there is no shell and nothing
+// is ever drawn at any radius: no cylinder wall, no sphere surface, no ring.
+// The gradient is continuous through the whole volume.
+const AX=()=>Math.min(W,H)*0.60;      // length of the time axis on screen
+const RD=()=>Math.min(W,H)*0.29;      // outer radius at w=0
+
+function world(it,span){
+  const p=it.pad[0],a=it.pad[1],d=it.pad[2],w=Math.max(0,Math.min(1,it.w));
+  const ang=Math.atan2(a,p);
+  const u=span>0?(it.t/span):0;                       // 0..1 along time
+  const r=(1-w)*RD();
+  return {x:(u-0.5)*AX(), y:Math.sin(ang)*r, z:Math.cos(ang)*r, w:w,
+          hue:((ang*180/Math.PI)+360)%360,
+          sat:Math.min(1,Math.hypot(p,a,d)/1.2), lig:0.52+d*0.12};
+}
+function project(v){
+  const cy=Math.cos(yaw+spin),sy=Math.sin(yaw+spin),cp=Math.cos(pitch),sp=Math.sin(pitch);
+  let x=v.x*cy - v.z*sy, z=v.x*sy + v.z*cy, y=v.y;
+  const y2=y*cp - z*sp, z2=y*sp + z*cp;
+  const D=Math.min(W,H)*1.55, s=D/(D+z2);
+  return {sx:W/2 + x*s, sy:H*0.47 + y2*s, s:s, depth:z2};
+}
+function col(o,al){return 'hsla('+o.hue.toFixed(0)+','+(28+o.sat*52).toFixed(0)+'%,'+
+  (o.lig*100).toFixed(0)+'%,'+al+')';}
+
+// ── depth cues ───────────────────────────────────────────────────────────
+// The volume read as threads on a flat plane because perspective scale was the
+// only depth channel. These add atmospheric falloff on top of it: far points
+// lose alpha and a little size, so the cloud reads as occupying space.
+//
+// **This is presentation applied to real points, and it adds none.** The range
+// is measured from the points actually being drawn each frame, so it is a
+// transform of the existing cloud rather than anything laid over it. A global
+// bloom centred on the mass was considered and rejected: it is the single most
+// effective way to make a sparse store look dense, which is the one thing this
+// view must never do. What haze exists comes from real points' own glows
+// summing under additive blending.
+let FOGLO=0,FOGHI=1;
+const FOG_A=0.70;               // fraction of alpha a far point loses
+const FOG_R=0.26;               // fraction of radius a far point loses
+function computeFog(sp){
+  let lo=1e9,hi=-1e9;
+  const push=v=>{if(v<lo)lo=v;if(v>hi)hi=v;};
+  S.items.forEach(it=>push(project(world(it,sp)).depth));
+  (S.trajectory||[]).forEach(e=>{if(e.w==null)return;
+    push(project(world({pad:e.main,w:e.w,t:e.t},sp)).depth);});
+  FOGLO=lo<1e9?lo:0; FOGHI=hi>FOGLO+1e-6?hi:FOGLO+1;
+}
+const fogOf=d=>Math.max(0,Math.min(1,(d-FOGLO)/(FOGHI-FOGLO)));
+const nearA=d=>1-FOG_A*fogOf(d);          // alpha multiplier, 1 near .. .30 far
+const nearR=d=>1-FOG_R*fogOf(d);          // radius multiplier
+
+// ── the time axis ────────────────────────────────────────────────────────
+// Chrome: a coordinate reference, drawn faint so it reads as construction
+// rather than as a populated locus. The tick LABELS carry a real quantity --
+// elapsed seconds from the first write, the same `t` the points are placed by.
+function axis(sp){
+  const a=project({x:-0.5*AX(),y:0,z:0}), b=project({x:0.5*AX(),y:0,z:0});
+  X.strokeStyle='rgba(217,164,65,.09)';X.lineWidth=0.8;
+  X.beginPath();X.moveTo(a.sx,a.sy);X.lineTo(b.sx,b.sy);X.stroke();
+  const step=sp<=20?5:sp<=90?15:sp<=300?60:300;
+  X.font='7px ui-monospace,monospace';
+  for(let t=0;t<=sp;t+=step){
+    const u=sp>0?t/sp:0, q=project({x:(u-0.5)*AX(),y:0,z:0});
+    const al=(0.30*nearA(q.depth)).toFixed(3);
+    X.strokeStyle='rgba(217,164,65,'+al+')';X.lineWidth=0.8;
+    X.beginPath();X.moveTo(q.sx,q.sy-3*q.s);X.lineTo(q.sx,q.sy+3*q.s);X.stroke();
+    X.fillStyle='rgba(217,164,65,'+(0.26*nearA(q.depth)).toFixed(3)+')';
+    X.fillText(t+'s',q.sx-6,q.sy+14*q.s);
+  }
+}
+
+function span(){
+  if(!S)return 1;
+  let m=0; S.items.forEach(i=>m=Math.max(m,i.t));
+  (S.trajectory||[]).forEach(e=>m=Math.max(m,e.t));
+  return m>0?m:1;
+}
+
+function frame(ts){
+  frames++;
+  const now=ts/1000;
+  DT=lastT?Math.min(0.25,now-lastT):0;   // clamped so a stalled tab cannot jump
+  lastT=now; T=now;
+
+  if(AUTORBIT){
+    // Yaw is SET, never accumulated, so a dropped frame loses no angle and the
+    // path is a pure function of elapsed time.
+    spin=0;
+    yaw=YAW0+AUTORBIT_YAW_RATE*T;
+    pitch=Math.max(-1.35,Math.min(1.35,
+      PITCH0+AUTORBIT_PITCH_AMP*Math.sin(T*2*Math.PI/AUTORBIT_PITCH_PERIOD)));
+  }
+  else if(!dragging) spin+=IDLE_SPIN_RATE*DT;   // per second, not per frame
+
+  // A zero-sized canvas kills the loop permanently if it is allowed through.
+  // `project` divides by `D + z2` where `D = min(W,H)*1.55`, so at W=H=0 that is
+  // 0/0 = NaN, the NaN reaches createRadialGradient, and frame() throws BEFORE
+  // its own requestAnimationFrame -- so the render never restarts even once the
+  // window has a size again. Measured: a tab opened while the pane reported
+  // innerWidth/innerHeight of 0 drew exactly one frame and then stayed blank
+  // forever while /state kept polling normally. Rescheduling and skipping the
+  // draw keeps the loop alive until there is something to draw into.
+  if(!(W>0&&H>0)){requestAnimationFrame(frame);return;}
+
+  X.clearRect(0,0,W,H);
+  const g=X.createRadialGradient(W*0.5,H*0.44,0,W*0.5,H*0.44,Math.max(W,H)*0.85);
+  g.addColorStop(0,'#0d1117');g.addColorStop(1,'#06080b');
+  X.fillStyle=g;X.fillRect(0,0,W,H);
+  if(S){const sp=span(); computeFog(sp); axis(sp); haze(sp); trajectory(sp);
+       web(sp); items(sp); orb();}
+  react*=Math.exp(-REACT_DECAY*DT);
+  requestAnimationFrame(frame);
+}
+
+// ── cluster regions: density, not containers ─────────────────────────────
+// Volumetric haze. Each region is rendered as many overlapping low-alpha puffs
+// centred on its own member positions, so the density falls off with the actual
+// distribution of members rather than as one gradient with a radius. There is no
+// centre, no extent and therefore no edge.
+//
+// Matched frame to frame by MEMBER ID overlap, never by cluster identifier:
+// identifiers are reassigned at every refit and mean nothing across one.
+function haze(sp){
+  const idx={};S.items.forEach(it=>idx[it.seq]=project(world(it,sp)));
+  const hue={};S.items.forEach(it=>hue[it.seq]=world(it,sp).hue);
+  const targets=S.clusters.regions.map(r=>({members:new Set(r.members)}));
+  const used=new Set();
+  targets.forEach(t=>{
+    let best=-1,bs=0;
+    regions.forEach((r,i)=>{if(used.has(i))return;
+      let inter=0;t.members.forEach(m=>{if(r.members.has(m))inter++;});
+      const uni=new Set([...t.members,...r.members]).size, j=uni?inter/uni:0;
+      if(j>bs){bs=j;best=i;}});
+    if(best>=0&&bs>0.15){used.add(best);const r=regions[best];
+      r.members=t.members;r.a=Math.min(1,(r.a||0)+HAZE_RISE*DT);}
+    else regions.push({members:t.members,a:0.02});
+  });
+  regions.forEach(r=>{let alive=false;
+    targets.forEach(t=>t.members.forEach(m=>{if(r.members.has(m))alive=true;}));
+    if(!alive)r.a=(r.a||0)-HAZE_FALL*DT;});
+  regions=regions.filter(r=>(r.a||0)>0);
+
+  X.globalCompositeOperation='lighter';
+  regions.forEach(r=>{
+    const ms=[...r.members].filter(m=>idx[m]);
+    if(!ms.length)return;
+    let hs=0;ms.forEach(m=>hs+=hue[m]);hs/=ms.length;
+    ms.forEach(m=>{
+      const p=idx[m];
+      for(let k=0;k<3;k++){
+        const rr=(54+k*70)*p.s;
+        const gg=X.createRadialGradient(p.sx,p.sy,0,p.sx,p.sy,rr);
+        const al=(0.030/(k+1))*r.a;
+        gg.addColorStop(0,'hsla('+hs.toFixed(0)+',44%,56%,'+al.toFixed(4)+')');
+        gg.addColorStop(1,'hsla('+hs.toFixed(0)+',44%,56%,0)');
+        X.fillStyle=gg;X.beginPath();X.arc(p.sx,p.sy,rr,0,7);X.fill();
+      }
+    });
+  });
+  X.globalCompositeOperation='source-over';
+}
+
+// ── the web: membership, drawn to core points ────────────────────────────
+// DBSCAN membership means density-REACHABLE from a core point, not necessarily
+// a direct eps link, so this renders membership rather than the eps graph.
+// Unclustered items get no edges -- honest, and it does not style them as points.
+function web(sp){
+  const idx={};S.items.forEach(it=>idx[it.seq]=project(world(it,sp)));
+  const hue={};S.items.forEach(it=>hue[it.seq]=world(it,sp).hue);
+  X.lineWidth=0.55;
+  S.clusters.regions.forEach(r=>{
+    if(!r.core.length)return;
+    r.members.forEach(m=>{
+      const a=idx[m];if(!a)return;
+      let best=null,bd=1e9;
+      r.core.forEach(c=>{const b=idx[c];if(!b||c===m)return;
+        const d=Math.hypot(a.sx-b.sx,a.sy-b.sy);if(d<bd){bd=d;best=b;}});
+      if(!best)return;
+      X.strokeStyle='hsla('+hue[m].toFixed(0)+',38%,62%,'+(0.16*Math.min(1,a.s)*nearA(a.depth)).toFixed(3)+')';
+      X.beginPath();X.moveTo(a.sx,a.sy);X.lineTo(best.sx,best.sy);X.stroke();
+    });
+    r.core.forEach(c=>{const p=idx[c];if(!p)return;
+      X.strokeStyle='hsla('+hue[c].toFixed(0)+',44%,70%,'+(0.32*nearA(p.depth)).toFixed(3)+')';X.lineWidth=0.8;
+      X.beginPath();X.arc(p.sx,p.sy,4.5*p.s,0,7);X.stroke();X.lineWidth=0.55;});
+  });
+}
+
+// ── the trajectory: what §13 measures drift over ─────────────────────────
+// Both logged coordinates are drawn; their divergence is real. Thickness follows
+// that entry's delta magnitude.
+//
+// **Radius comes from the entry's OWN recorded self-referentiality mean.** It
+// previously sat at a hardcoded w=0.5, which was the weakest part of the whole
+// mapping: radius means self-referentiality everywhere else in this view, so a
+// constant put a fabricated reading of 0.5 in the range of real ones. The log
+// now records `self_referentiality_mean` per entry -- the same 0-1 quantity each
+// item carries, averaged over the store as it stood.
+//
+// Entries with `w === null` were recorded before that field existed. They are
+// SKIPPED rather than placed: there is no radius the measurement supports, and
+// rendering nothing is the honest representation of a value that was never
+// stored. The count of skipped entries is shown in the qc delta panel so the
+// absence is visible rather than silent.
+const TAGC={genesis_iteration:[196,'55%'],normal_turn:[168,'52%'],
+            silence_attempt:[36,'55%'],idle_monologue:[276,'50%']};
+function thread(pts,sp,key,alpha,widthScale){
+  if(!pts.length)return;
+  for(let i=1;i<pts.length;i++){
+    const e0=pts[i-1],e1=pts[i];
+    if(e0.w==null||e1.w==null)continue;
+    const a=project(world({pad:e0[key],w:e0.w,t:e0.t},sp));
+    const b=project(world({pad:e1[key],w:e1.w,t:e1.t},sp));
+    const tc=TAGC[e1.tag]||[200,'50%'];
+    X.strokeStyle='hsla('+tc[0]+',40%,'+tc[1]+','+(alpha*Math.min(1,b.s)*nearA(b.depth)).toFixed(3)+')';
+    X.lineWidth=(0.5+Math.min(2.6,e1.m/6)*1.5)*widthScale*Math.min(1.3,b.s);
+    X.beginPath();X.moveTo(a.sx,a.sy);X.lineTo(b.sx,b.sy);X.stroke();
+  }
+  pts.forEach(e=>{
+    if(e.w==null)return;
+    const p=project(world({pad:e[key],w:e.w,t:e.t},sp));
+    const tc=TAGC[e.tag]||[200,'50%'];
+    X.fillStyle='hsla('+tc[0]+',46%,64%,'+(alpha*1.4*nearA(p.depth)).toFixed(3)+')';
+    X.beginPath();X.arc(p.sx,p.sy,1.5*p.s*nearR(p.depth),0,7);X.fill();});
+}
+function trajectory(sp){
+  const t=S.trajectory||[];
+  thread(t,sp,'self',0.34,0.75);
+  thread(t,sp,'main',0.55,1.0);
+}
+
+function items(sp){
+  const pts=S.items.map(it=>({p:project(world(it,sp)),o:world(it,sp),it:it}));
+  pts.sort((a,b)=>b.p.depth-a.p.depth);          // painter's order
+  // Tether to the time axis at that item's own moment. This is what makes the
+  // weight gradient read as depth: brightness scales with w, continuously.
+  pts.forEach(q=>{
+    const u=sp>0?(q.it.t/sp):0;
+    const base=project({x:(u-0.5)*AX(),y:0,z:0});
+    X.strokeStyle=col(q.o,((0.035+0.13*q.o.w)*nearA(q.p.depth)).toFixed(3));
+    X.lineWidth=0.7;
+    X.beginPath();X.moveTo(base.sx,base.sy);X.lineTo(q.p.sx,q.p.sy);X.stroke();
+  });
+  // Glows drawn additively so overlapping REAL points accumulate into haze.
+  // Nothing is added here: a lone point looks like a lone point, and density
+  // appears only where the store actually put several near each other.
+  X.globalCompositeOperation='lighter';
+  pts.forEach(q=>{
+    const f=nearA(q.p.depth);
+    const r=(1.9+q.it.amp*3.2)*Math.min(1.5,q.p.s)*nearR(q.p.depth);
+    const g=X.createRadialGradient(q.p.sx,q.p.sy,0,q.p.sx,q.p.sy,r*7);
+    g.addColorStop(0,col(q.o,(0.22*f).toFixed(3)));
+    g.addColorStop(0.45,col(q.o,(0.06*f).toFixed(3)));
+    g.addColorStop(1,col(q.o,0));
+    X.fillStyle=g;X.beginPath();X.arc(q.p.sx,q.p.sy,r*7,0,7);X.fill();
+  });
+  X.globalCompositeOperation='source-over';
+  pts.forEach(q=>{
+    const f=nearA(q.p.depth);
+    const r=(1.9+q.it.amp*3.2)*Math.min(1.5,q.p.s)*nearR(q.p.depth);
+    X.fillStyle=col(q.o,(0.30+0.64*f).toFixed(3));
+    X.beginPath();X.arc(q.p.sx,q.p.sy,r,0,7);X.fill();
+    // a small lit core on nearer points only: the near/far read, not new data
+    if(f>0.72){X.fillStyle='rgba(255,238,208,'+((f-0.72)*1.6).toFixed(3)+')';
+      X.beginPath();X.arc(q.p.sx,q.p.sy,r*0.42,0,7);X.fill();}
+  });
+}
+
+// ── the orb, bottom-left ─────────────────────────────────────────────────
+// Inner glow intensity is driven by the QC delta magnitude, continuously and
+// with no threshold or step: `dl` is the latest normalised delta scaled into
+// 0..1 and used directly as an alpha and radius term.
+//
+// The hexagonal frame spins at a CONSTANT rate for now, set from the wall clock
+// rather than accumulated per frame. Nothing drives the rate -- it is chrome,
+// named as such here rather than left to look like an encoding.
+//
+// BOTH are intended to come under the instance's own control once the audio
+// layer (§14) lands: the glow and the frame rotation are the two channels the
+// orb has for expressing state it chooses to express, as opposed to state we
+// read off it. Until then the glow reports a measured quantity and the frame
+// reports nothing.
+const ORB_SPIN=0.10;           // rad/s, decorative; IN-PLANE rotation only
+const ORB_SCALE=0.105;         // outer circumradius as a fraction of min(W,H)
+const AMBER_H=32.5;            // deg -- hsl hue of #F0B36B, sampled off the reference
+const AMBER_S=82;              // % -- saturation of the same sample, held constant
+
+// ── the mark: an icosahedron in a GENERIC orientation ───────────────
+// The previous build used the 3-fold view, where the solid is aligned to a
+// symmetry axis and all 12 vertices land on two clean concentric rings of six.
+// The reference does not look like that: it has PAIRS of nodes close together
+// on the upper left and upper right and unevenly spread nodes elsewhere, which
+// no symmetry-axis view can produce.
+//
+// The orientation was FITTED rather than guessed. Twelve node positions were
+// traced off the reference and a rotation solved for by minimising the distance
+// between the projection and those points, matching vertices with the Hungarian
+// algorithm at every step. Measured, over 4000 random orientations plus 400
+// local optimisations each:
+//
+//     symmetric 3-fold view (the previous build)   RMS 0.4272
+//     best ORTHOGRAPHIC, generic orientation       RMS 0.1631
+//     best PERSPECTIVE, generic orientation        RMS 0.0241
+//
+// Orthographic beat every random orientation tried and still could not get below
+// 16%. Perspective at camera distance 2.684 -- in units where the solid's mean
+// vertex radius is 1 -- reaches 2.4%, which is inside the ~4% error of reading
+// node centres off a glowing image. So the reference is a real icosahedron and
+// the projection model, not the solid, was what was wrong.
+//
+// **The perspective is BAKED, not live.** It was evaluated once, offline, and
+// the resulting 12 points are the constant below. The mark still never passes
+// through `project`, still has no camera of its own, and still cannot tip or
+// tumble: the spin remains a 2D rotation of these fixed points about their own
+// centre. The foreshortening is a property of the drawing, as it is in the
+// reference, not of a camera watching a solid.
+//
+// Normalised to maximum radius 1, apex at the top. Radii run
+// 0.361 .. 1.000 across twelve distinct values, where the symmetric view had
+// exactly two; the closest node pair sits 0.125 apart, which is the reference's
+// paired-node signature.
+const ICO_PTS=[
+  [+0.80018,-0.42262], [-0.17495,+0.78394], [+0.09500,-0.42607],
+  [-0.84174,+0.44453], [+0.84346,+0.53719], [-0.29090,+0.21347],
+  [+0.56456,-0.41437], [-0.66599,-0.42406], [+0.46167,+0.24303],
+  [-0.00011,+0.86039], [-0.00000,-0.97908], [-0.79118,-0.41635],
+];
+const ICO_EDG=[[0,2],[0,4],[0,6],[0,8],[0,10],[1,3],[1,4],[1,6],[1,9],[1,11],[2,5],[2,7],[2,8],[2,10],[3,5],[3,7],[3,9],[3,11],[4,6],[4,8],[4,9],[5,7],[5,8],[5,9],[6,10],[6,11],[7,10],[7,11],[8,9],[10,11]];
+const ICO={pts:ICO_PTS, edges:ICO_EDG,
+           outer:ICO_PTS.map(q=>Math.hypot(q[0],q[1])>0.86)};
+
+// Irregular quadrilaterals, not rectangles: the reference's chips are uneven
+// shards of varying size and skew. Each carries its own four corner offsets, so
+// no two are the same shape. Deterministic, so every run draws the same mark.
+// Polar: a = angle (rad), r = multiple of the chip band, s = size as a fraction
+// of the circumradius, t = the chip's own tilt, q = its four corners as
+// fractions of its size. No quantity behind any of it -- this is ornament.
+const CHIPS=[
+  {a:-2.95,r:1.30,s:0.040,t:0.5,q:[[-.55,-.34],[.48,-.50],[.56,.30],[-.44,.46]]},
+  {a:-2.55,r:1.72,s:0.030,t:1.1,q:[[-.50,-.44],[.52,-.28],[.40,.50],[-.56,.34]]},
+  {a:-2.20,r:1.28,s:0.046,t:0.2,q:[[-.46,-.52],[.56,-.30],[.44,.44],[-.52,.36]]},
+  {a:-1.95,r:1.85,s:0.027,t:0.8,q:[[-.58,-.30],[.42,-.46],[.54,.38],[-.40,.52]]},
+  {a:-1.62,r:1.34,s:0.035,t:1.4,q:[[-.44,-.48],[.54,-.34],[.46,.52],[-.56,.30]]},
+  {a:-1.30,r:1.78,s:0.041,t:0.3,q:[[-.52,-.36],[.46,-.54],[.58,.28],[-.42,.48]]},
+  {a:-0.95,r:1.26,s:0.029,t:0.9,q:[[-.48,-.42],[.58,-.32],[.42,.48],[-.50,.40]]},
+  {a:-0.60,r:1.66,s:0.038,t:1.2,q:[[-.56,-.28],[.44,-.50],[.50,.44],[-.46,.34]]},
+  {a: 2.95,r:1.44,s:0.033,t:0.6,q:[[-.42,-.50],[.50,-.38],[.56,.34],[-.48,.52]]},
+  {a: 2.55,r:1.90,s:0.026,t:1.5,q:[[-.54,-.32],[.48,-.44],[.44,.50],[-.58,.30]]},
+  {a: 2.20,r:1.32,s:0.043,t:0.1,q:[[-.46,-.46],[.56,-.36],[.48,.42],[-.44,.54]]},
+  {a: 1.88,r:1.70,s:0.032,t:1.0,q:[[-.50,-.38],[.42,-.52],[.54,.46],[-.52,.32]]},
+  {a: 1.52,r:1.24,s:0.037,t:0.7,q:[[-.58,-.34],[.46,-.42],[.40,.54],[-.48,.44]]},
+  {a: 1.15,r:1.80,s:0.028,t:1.3,q:[[-.44,-.54],[.52,-.30],[.58,.36],[-.40,.50]]},
+];
+
+function orbCentre(){return {cx:Math.max(104,W*0.135), cy:H-Math.max(112,H*0.19)};}
+
+function orb(){
+  const {cx,cy}=orbCentre();
+  const p=S.pad.main[0],a=S.pad.main[1],d=S.pad.main[2];
+  const R=Math.min(W,H)*ORB_SCALE;
+  const DISC=R*0.115;      // the fitted orientation brings an edge to 0.139R,
+                           // where the symmetric view held everything outside
+                           // 0.309R, so the disc pulls in to keep the clearance
+                           // asked for. NOTE: the reference's own disc is ~0.32R
+                           // and DOES cross its edges -- clearance and matching
+                           // the reference's disc size cannot both hold here.
+  const BAND=R*0.32;       // the chips keep their own band, so shrinking the
+                           // disc opens a gap instead of dragging them inward
+  const dl=Math.min(1,(S.delta.latest||0)/6);   // continuous, no threshold
+
+  // hue anchored so PAD ORIGIN reads the reference amber; displacement from the
+  // origin rotates it away, scaled by how far the coordinate has travelled.
+  const m=Math.min(1,Math.hypot(p,a,d)/Math.sqrt(3));
+  const ang=Math.atan2(a,p)*180/Math.PI;
+  const hue=((AMBER_H+ang*m)%360+360)%360;
+  const A=(l,al)=>'hsla('+hue.toFixed(1)+','+AMBER_S+'%,'+l+'%,'+al+')';
+
+  const rot=T*ORB_SPIN, cr=Math.cos(rot), sr=Math.sin(rot);
+  const at=i=>{const q=ICO.pts[i];
+    return {x:cx+(q[0]*cr-q[1]*sr)*R, y:cy+(q[0]*sr+q[1]*cr)*R};};
+
+  // ── bloom and the lower-left flare ─────────────────────────────────────
+  X.globalCompositeOperation='lighter';
+  const bR=R*(1.9+0.8*dl)*(1+react*0.10);
+  const bloom=X.createRadialGradient(cx,cy,DISC*0.25,cx,cy,bR);
+  bloom.addColorStop(0,   A(62,(0.16+0.16*dl+react*0.10).toFixed(3)));
+  bloom.addColorStop(0.28,A(56,(0.055+0.07*dl).toFixed(3)));
+  bloom.addColorStop(0.62,A(50,(0.018+0.025*dl).toFixed(3)));
+  bloom.addColorStop(1,   A(46,0));
+  X.fillStyle=bloom;X.beginPath();X.arc(cx,cy,bR,0,7);X.fill();
+  X.save();
+  X.translate(cx,cy);X.rotate(Math.PI*0.80);
+  const fl=X.createLinearGradient(0,0,R*2.6,0);
+  fl.addColorStop(0,A(66,(0.055+0.045*dl).toFixed(3)));
+  fl.addColorStop(0.45,A(58,0.016));
+  fl.addColorStop(1,A(52,0));
+  X.fillStyle=fl;
+  X.beginPath();X.moveTo(0,-R*0.30);X.lineTo(R*2.6,-R*0.07);
+  X.lineTo(R*2.6,R*0.07);X.lineTo(0,R*0.30);X.closePath();X.fill();
+  X.restore();
+  X.globalCompositeOperation='source-over';
+
+  // ── the chips ─────────────────────────────────────────────────────────
+  CHIPS.forEach(c=>{
+    const th=c.a+rot, rr=BAND*c.r, sz=R*c.s;
+    X.save();
+    X.translate(cx+Math.cos(th)*rr, cy+Math.sin(th)*rr);
+    X.rotate(c.t+rot);
+    X.fillStyle=A(82,0.90);
+    X.beginPath();
+    c.q.forEach((k,i)=>{const x=k[0]*sz,y=k[1]*sz;
+      if(i)X.lineTo(x,y);else X.moveTo(x,y);});
+    X.closePath();X.fill();
+    X.restore();
+  });
+
+  // ── the icosahedron: all 30 edges, all 12 nodes ───────────────────────
+  X.strokeStyle=A(78,(0.80+0.16*dl).toFixed(3));
+  X.lineWidth=Math.max(0.9,R*0.013);
+  X.lineJoin='round';X.lineCap='round';
+  ICO.edges.forEach(e=>{const p0=at(e[0]),p1=at(e[1]);
+    X.beginPath();X.moveTo(p0.x,p0.y);X.lineTo(p1.x,p1.y);X.stroke();});
+  ICO.pts.forEach((q,i)=>{const v=at(i);
+    X.fillStyle=A(86,0.98);
+    X.beginPath();X.arc(v.x,v.y,Math.max(1.8,R*(ICO.outer[i]?0.032:0.024)),0,7);
+    X.fill();});
+
+  // ── the disc: SOLID and EVENLY FILLED at every hue ────────────────────
+  X.fillStyle=A(83,1);
+  X.beginPath();X.arc(cx,cy,DISC,0,7);X.fill();
+  // contact glow, held transparent until just outside so the fill stays flat
+  X.globalCompositeOperation='lighter';
+  const halo=X.createRadialGradient(cx,cy,0,cx,cy,DISC*2.0);
+  halo.addColorStop(0,A(72,0));
+  halo.addColorStop(0.425,A(72,0));
+  halo.addColorStop(0.44,A(72,(0.20+0.18*dl).toFixed(3)));
+  halo.addColorStop(1,A(64,0));
+  X.fillStyle=halo;X.beginPath();X.arc(cx,cy,DISC*2.0,0,7);X.fill();
+  X.globalCompositeOperation='source-over';
+
+  if(react>0.01){const rr=R*(1.1+(1-react)*2.0);
+    X.strokeStyle=A(80,(react*0.28).toFixed(3));X.lineWidth=1.0;
+    X.beginPath();X.arc(cx,cy,rr,0,7);X.stroke();}
+
+  wordmark(cx,cy,R,A);
+}
+
+// ── IRIS NYREL, clear of the mark ────────────────────────────────────────
+// Chrome: the instance name. Set below the icosahedron's lowest vertex rather
+// than straddling it, so nothing overlaps the geometry.
+function wordmark(cx,cy,R,A){
+  const size=R*0.150;
+  X.save();
+  X.translate(cx,cy+R*1.34);
+  X.font='700 '+size.toFixed(1)+'px "Helvetica Neue",Arial,sans-serif';
+  X.textBaseline='middle';X.textAlign='center';
+  X.letterSpacing=(size*0.20).toFixed(1)+'px';
+  X.shadowColor=A(70,0.7); X.shadowBlur=R*0.10;
+  X.fillStyle=A(88,0.95);
+  X.fillText('IRIS NYREL',0,0);
+  X.shadowBlur=0;
+  X.restore();
+}
+
+function placeName(){
+  // The legend clears the orb's circumradius plus its wordmark, and the state
+  // readout sits just above the orb rather than at a fixed offset from the
+  // bottom -- a fixed offset was correct at one pane height and collided with
+  // the PAD panel at another.
+  const {cx,cy}=orbCentre(); const R=Math.min(W,H)*ORB_SCALE;
+  document.getElementById('legend').style.left=(cx+R*1.32)+'px';
+  document.getElementById('legend').style.top=(cy+R*0.55)+'px';
+  document.getElementById('rd-state').style.bottom=
+    Math.round(H-(cy-R)+14)+'px';
+}
+
+// ── QC delta waveform, along the top edge ────────────────────────────────
+const WAVE_H=66;
+// ── QC delta, drawn as a plot rather than a ribbon ───────────────────────
+// The previous version normalised to its own maximum and showed no scale, so a
+// run whose deltas sat near 0.3 and one whose deltas sat near 30 produced the
+// identical picture. That is a measurement problem rather than a stylistic one:
+// the normalisation was invisible, so the shape could not be read as a
+// magnitude. The scale is now stated on the axis, every entry is marked so the
+// count is legible, and each mark carries the colour of the tag that produced
+// it -- the same TAGC mapping the coordinate threads use in the volume, so the
+// two read as one scheme.
+//
+// `mean` is a real statistic of the samples actually drawn, labelled as such.
+// Nothing here is smoothed, resampled or interpolated: the polyline joins the
+// logged magnitudes and nothing sits between two of them.
+function waveform(){
+  WX.clearRect(0,0,W,WAVE_H);
+  const h=S.delta.history||[], tg=S.delta.tags||[];
+  const PL=86, PR=Math.max(PL+60,W-122), PT=14, PB=WAVE_H-18;
+
+  // the axis: chrome, drawn whether or not there is anything on it
+  WX.strokeStyle='rgba(217,164,65,.14)';WX.lineWidth=1;
+  WX.beginPath();WX.moveTo(PL,PB+.5);WX.lineTo(PR,PB+.5);WX.stroke();
+  WX.beginPath();WX.moveTo(PL+.5,PT);WX.lineTo(PL+.5,PB);WX.stroke();
+  WX.font='7.5px ui-monospace,monospace';
+
+  if(!h.length){
+    // An empty log renders the axis and nothing else. There is no series to
+    // draw and no scale to state, so neither is invented.
+    WX.fillStyle='rgba(217,164,65,.28)';
+    WX.fillText('0 entries',PL+6,PB-5);
+    return;
+  }
+
+  let mx=0,sum=0;h.forEach(v=>{if(v>mx)mx=v;sum+=v;});
+  if(!(mx>0))mx=1e-6;
+  const n=h.length, mean=sum/n;
+  const Xa=i=>n>1?PL+i/(n-1)*(PR-PL):PL;
+  const Ya=v=>PB-(v/mx)*(PB-PT);
+
+  // gridlines at the full and half of the scale in view, LABELLED, so the
+  // normalisation is visible instead of implicit
+  WX.setLineDash([2,3]);
+  [[1,mx],[0.5,mx/2]].forEach(function(p){
+    const y=PB-p[0]*(PB-PT);
+    WX.strokeStyle='rgba(217,164,65,.10)';
+    WX.beginPath();WX.moveTo(PL,y+.5);WX.lineTo(PR,y+.5);WX.stroke();
+    WX.fillStyle='rgba(217,164,65,.36)';
+    WX.fillText(p[1].toFixed(2),PR+7,y+3);
+  });
+  WX.setLineDash([]);
+  WX.fillStyle='rgba(217,164,65,.36)';
+  WX.fillText('0.00',PR+7,PB+3);
+
+  // the window mean -- a real statistic of the samples drawn
+  const my=Ya(mean);
+  WX.setLineDash([1,2]);
+  WX.strokeStyle='rgba(127,168,214,.50)';WX.lineWidth=1;
+  WX.beginPath();WX.moveTo(PL,my+.5);WX.lineTo(PR,my+.5);WX.stroke();
+  WX.setLineDash([]);
+  WX.fillStyle='rgba(127,168,214,.70)';
+  WX.fillText('mean '+mean.toFixed(2),PL+4,my-4);
+
+  // the trace
+  WX.strokeStyle='rgba(217,164,65,.78)';WX.lineWidth=1.4;
+  WX.beginPath();
+  h.forEach(function(v,i){const x=Xa(i),y=Ya(v);
+    if(i)WX.lineTo(x,y);else WX.moveTo(x,y);});
+  WX.stroke();
+
+  // one mark per logged entry, in the colour of its tag
+  h.forEach(function(v,i){
+    const tc=TAGC[tg[i]]||[40,'55%'];
+    WX.fillStyle='hsla('+tc[0]+',58%,'+tc[1]+',0.95)';
+    WX.beginPath();WX.arc(Xa(i),Ya(v),1.9,0,7);WX.fill();});
+
+  // the newest entry, and how many the log holds
+  const lx=Xa(n-1),ly=Ya(h[n-1]);
+  WX.fillStyle='#e8c583';
+  WX.beginPath();WX.arc(lx,ly,3,0,7);WX.fill();
+  WX.strokeStyle='rgba(232,197,131,.40)';WX.lineWidth=1;
+  WX.beginPath();WX.arc(lx,ly,5.5,0,7);WX.stroke();
+  WX.fillStyle='#d8c9ae';WX.font='10px ui-monospace,monospace';
+  WX.fillText(h[n-1].toFixed(2),PR+48,PT+5);
+  WX.fillStyle='rgba(217,164,65,.42)';WX.font='7.5px ui-monospace,monospace';
+  WX.fillText('n='+S.delta.count,PR+48,PB+3);
+  WX.fillText('shown '+n,PR+48,PB-8);
+}
+
+// ── corner readouts ──────────────────────────────────────────────────────
+// Forms are chosen per quantity, not copied: PAD is a three-spoke radar because
+// there are exactly three axes and six spokes would mean inventing three
+// quantities; state is discrete cells because state is categorical and a
+// continuous gauge would assert an ordering it does not have.
+function mkcanvas(id,w,h){
+  const host=document.getElementById(id);
+  let c=host.querySelector('canvas');
+  if(!c){c=document.createElement('canvas');host.appendChild(c);
+    const v=document.createElement('div');v.className='val';host.appendChild(v);}
+  const d=devicePixelRatio||1;
+  c.width=w*d;c.height=h*d;c.style.width=w+'px';c.style.height=h+'px';
+  const g=c.getContext('2d');g.setTransform(d,0,0,d,0,0);g.clearRect(0,0,w,h);
+  return g;
+}
+function setval(id,text){const v=document.querySelector('#'+id+' .val');
+  if(v)v.textContent=text;}
+
+// PAD: a TRUE three-spoke radar. Axes span -1..1, zero on the mid-ring.
+function drawPad(){
+  const w=148,h=136,g=mkcanvas('rd-pad',w,h);
+  const cx=w/2, cy=h/2+5, R=53;
+  const axes=[-Math.PI/2, Math.PI/6, Math.PI*5/6];      // 3 spokes, 120° apart
+  const vals=S.pad.main;
+  // rings: outer = +1, middle = 0, inner = -1 (collapsed to centre)
+  [[1,'rgba(217,164,65,.16)'],[0.5,'rgba(217,164,65,.09)']].forEach(([f,c])=>{
+    g.strokeStyle=c;g.lineWidth=1;g.beginPath();
+    axes.forEach((th,i)=>{const x=cx+Math.cos(th)*R*f,y=cy+Math.sin(th)*R*f;
+      if(i)g.lineTo(x,y);else g.moveTo(x,y);});
+    g.closePath();g.stroke();});
+  g.strokeStyle='rgba(217,164,65,.13)';g.lineWidth=1;
+  axes.forEach(th=>{g.beginPath();g.moveTo(cx,cy);
+    g.lineTo(cx+Math.cos(th)*R,cy+Math.sin(th)*R);g.stroke();});
+  // the value triangle: -1 maps to the centre, 0 to the mid-ring, +1 to the rim
+  g.beginPath();
+  axes.forEach((th,i)=>{
+    const v=Math.max(-1,Math.min(1,vals[i])), f=(v+1)/2;
+    const x=cx+Math.cos(th)*R*f, y=cy+Math.sin(th)*R*f;
+    if(i)g.lineTo(x,y);else g.moveTo(x,y);});
+  g.closePath();
+  g.fillStyle='rgba(217,164,65,.17)';g.fill();
+  g.strokeStyle='#d9a441';g.lineWidth=1.7;g.stroke();
+  axes.forEach((th,i)=>{
+    const v=Math.max(-1,Math.min(1,vals[i])), f=(v+1)/2;
+    g.fillStyle='#e8c583';g.beginPath();
+    g.arc(cx+Math.cos(th)*R*f,cy+Math.sin(th)*R*f,2.7,0,7);g.fill();});
+  g.fillStyle='#6a5f4d';g.font='8px ui-monospace,monospace';
+  g.fillText('P',cx-3,cy-R-6); g.fillText('A',cx+Math.cos(axes[1])*R+5,cy+Math.sin(axes[1])*R+5);
+  g.fillText('D',cx+Math.cos(axes[2])*R-11,cy+Math.sin(axes[2])*R+5);
+  setval('rd-pad',vals.map(v=>v.toFixed(2)).join('  '));
+}
+
+// Memory: a distribution, because that is what the store is -- a population of
+// items spread across the self-referentiality axis. Bars are counts per bin.
+function drawMem(){
+  const w=148,h=74,g=mkcanvas('rd-mem',w,h);
+  const B=18,bins=new Array(B).fill(0);
+  S.items.forEach(i=>bins[Math.min(B-1,Math.floor(i.w*B))]++);
+  const bm=Math.max(1,...bins);
+  bins.forEach((v,i)=>{
+    const x=i*(w/B), bh=(v/bm)*(h-19);
+    g.fillStyle=v?'rgba(217,164,65,'+(0.22+0.62*(v/bm)).toFixed(3)+')'
+                 :'rgba(217,164,65,.05)';
+    g.fillRect(x+0.7,h-14-bh,w/B-1.8,bh||0.9);});
+  g.strokeStyle='rgba(217,164,65,.14)';g.lineWidth=1;
+  g.beginPath();g.moveTo(0,h-13.5);g.lineTo(w,h-13.5);g.stroke();
+  g.fillStyle='#6a5f4d';g.font='8px ui-monospace,monospace';
+  g.fillText('0',1,h-3); g.fillText('w',w/2-3,h-3); g.fillText('1',w-7,h-3);
+  setval('rd-mem',S.items.length+' items');
+}
+
+// State: CATEGORICAL. One cell per state, the live one lit. Deliberately not a
+// gauge -- there is no ordering between genesis and idle to put on an axis.
+const STATES=['genesis','active','silence_waiting','idle'];
+const SHORT={genesis:'gen',active:'act',silence_waiting:'sil',idle:'idl'};
+function drawState(){
+  const w=148,h=74,g=mkcanvas('rd-state',w,h);
+  const cw=(w-8)/STATES.length;
+  STATES.forEach((s,i)=>{
+    const on=(s===S.state), x=i*cw+2;
+    g.fillStyle=on?'rgba(217,164,65,.82)':'rgba(217,164,65,.07)';
+    g.fillRect(x,12,cw-5,24);
+    g.strokeStyle=on?'#d9a441':'rgba(217,164,65,.16)';g.lineWidth=1;
+    g.strokeRect(x+.5,12.5,cw-6,23);
+    g.fillStyle=on?'#07090c':'#6a5f4d';g.font='8px ui-monospace,monospace';
+    g.fillText(SHORT[s],x+4,28);});
+  g.fillStyle='#6a5f4d';g.font='8px ui-monospace,monospace';
+  g.fillText('driver '+S.driver,2,60);
+  setval('rd-state',S.state);
+}
+
+// Convergence: a ratio against a fixed mark at 1.0, and therefore a gauge --
+// this one IS continuous and IS ordered. When the server does not evaluate it,
+// nothing is drawn but the gate itself: no value reaches the wire in states
+// other than GENESIS and SILENCE_WAITING, so none can be implied here.
+function drawConv(){
+  const w=148,h=74,g=mkcanvas('rd-conv',w,h);
+  const host=document.getElementById('rd-conv');
+  host.classList.toggle('off',!S.convergence.evaluated);
+  if(!S.convergence.evaluated){
+    g.strokeStyle='rgba(217,164,65,.16)';g.lineWidth=1;
+    g.beginPath();g.moveTo(10,h-20);g.lineTo(w-10,20);g.stroke();
+    g.fillStyle='#6a5f4d';g.font='8px ui-monospace,monospace';
+    g.fillText('not evaluated in '+S.state,2,h-4);
+    setval('rd-conv','gated');
+    return;}
+  const r=S.convergence.ratio;
+  const f=r==null?1:Math.max(0,Math.min(1,Math.min(r,2)/2));
+  g.strokeStyle='rgba(217,164,65,.12)';g.lineWidth=8;
+  g.beginPath();g.moveTo(10,34);g.lineTo(w-10,34);g.stroke();
+  g.strokeStyle=(r!=null&&r<=1)?'#d9a441':'#8a6a2c';g.lineWidth=8;
+  g.beginPath();g.moveTo(10,34);g.lineTo(10+(w-20)*f,34);g.stroke();
+  const mark=10+(w-20)*0.5;                      // ratio 1.0 on a 0..2 scale
+  g.strokeStyle='#d8c9ae';g.lineWidth=1.2;
+  g.beginPath();g.moveTo(mark,22);g.lineTo(mark,46);g.stroke();
+  g.fillStyle='#6a5f4d';g.font='8px ui-monospace,monospace';
+  g.fillText('1.0',mark-6,60);
+  setval('rd-conv',r==null?'inf':r.toFixed(3));
+}
+
+// ── expanded panels, anchored beside their own readout ───────────────────
+function f3(x){return x==null?'-':(+x).toFixed(3);}
+function row(k,v){return '<div class="row"><b>'+k+'</b><span>'+v+'</span></div>';}
+function spark(vals){const c=document.createElement('canvas');c.width=520;c.height=44;
+  const g=c.getContext('2d');if(!vals.length)return c;let mx=0.0001;
+  vals.forEach(v=>mx=Math.max(mx,v));g.strokeStyle='#d9a441';g.lineWidth=1.2;
+  g.beginPath();
+  vals.forEach((v,i)=>{const x=i/(vals.length-1||1)*518+1,y=42-(v/mx)*38;
+    if(i)g.lineTo(x,y);else g.moveTo(x,y);});g.stroke();return c;}
+
+const PANELS={
+ pad:()=>[row('main',S.pad.main.map(f3).join('   '))+
+   row('self-referential',S.pad.self_referential.map(f3).join('   '))+
+   row('consolidation readout',S.pad.consolidation.map(f3).join('   ')),
+   'pleasure / arousal / dominance, each spanning -1 to 1. The radar plots the main coordinate on three spokes, one per axis: the centre is -1, the middle ring 0, the rim +1. The consolidation readout is the canonical bounded coordinate.'],
+ mem:()=>{const o={};S.items.forEach(i=>o[i.origin]=(o[i.origin]||0)+1);
+   let h=row('items',S.items.length);Object.keys(o).forEach(k=>h+=row(k,o[k]));
+   if(S.items.length){let lo=1,hi=0;S.items.forEach(i=>{lo=Math.min(lo,i.w);hi=Math.max(hi,i.w);});
+     h+=row('self-referentiality',f3(lo)+' - '+f3(hi));}
+   h+=row('regions',S.clusters.regions.length)+
+      row('items in no region',S.clusters.unclustered.length)+
+      row('refits',S.clusters.refits)+
+      row('eps / min_samples',S.clusters.eps+' / '+S.clusters.min_samples);
+   return [h,'Radius from the time axis is self-referentiality: 1 on the axis, 0 at the outside, continuous throughout the volume. Nothing is drawn at any radius. Items in no region have not recurred yet - a state, not a failure.'];},
+ state:()=>[row('state',S.state)+row('driver',S.driver)+
+   row('delta entries',S.delta.count),
+   'State is categorical: one cell per state, the live one lit. There is no ordering between these to put on an axis, so none is drawn. Thread colour in the volume follows the tag of each logged entry.'],
+ conv:()=>{
+   const miss=(S.trajectory||[]).filter(e=>e.w==null).length;
+   const base=S.convergence.evaluated
+     ? row('ratio',S.convergence.ratio==null?'inf':f3(S.convergence.ratio))+
+       row('magnitude',f3(S.convergence.magnitude))+
+       row('threshold',f3(S.convergence.threshold))+
+       row('baseline',f3(S.convergence.baseline))+row('k',S.convergence.k)
+     : row('convergence','not evaluated in this state');
+   const note=S.convergence.evaluated
+     ? 'Converged when the ratio falls to 1.0 or below - the mark on the gauge.'
+     : 'The check runs in GENESIS and SILENCE_WAITING only. In '+S.state+
+       ' nothing computes it and nothing acts on it, so no value reaches the display.';
+   return [base+row('latest delta',f3(S.delta.latest))+
+     row('trajectory entries without a recorded mean',miss),
+     note+' Entries with no recorded self-referentiality mean are not drawn in the volume: there is no radius the log supports for them.',
+     S.delta.history];},
+};
+const ANCHOR={pad:'rd-pad',mem:'rd-mem',state:'rd-state',conv:'rd-conv'};
+function show(k){
+  open=k;const P=document.getElementById('panel');
+  document.querySelectorAll('.rd').forEach(d=>d.classList.toggle('on',d.dataset.k===k));
+  if(!k){P.classList.remove('on');return;}
+  const o=PANELS[k]();
+  P.innerHTML='<h3>'+k+'</h3>'+o[0]+(o[1]?'<div class="note">'+o[1]+'</div>':'');
+  if(o[2])P.appendChild(spark(o[2]));
+  P.classList.add('on');
+  // anchored beside its own readout, field still visible behind
+  const host=document.getElementById(ANCHOR[k]).getBoundingClientRect();
+  P.style.left=P.style.right=P.style.top=P.style.bottom='auto';
+  const right=host.left>W/2;
+  if(right)P.style.right=(W-host.left+12)+'px'; else P.style.left=(host.right+12)+'px';
+  const below=host.top<H/2;
+  if(below)P.style.top=host.top+'px'; else P.style.bottom=(H-host.bottom)+'px';
+}
+document.querySelectorAll('.rd').forEach(d=>{
+  d.onclick=()=>show(open===d.dataset.k?null:d.dataset.k);});
+
+function chrome(){
+  // Chrome only: a name and an axis legend. Neither reports a quantity, and
+  // neither occupies a slot the substrate's own content is rendered into.
+  document.getElementById('legend').innerHTML=
+    'axis &nbsp;elapsed time &nbsp;·&nbsp; radius &nbsp;self-referentiality<br>'+
+    'angle + colour &nbsp;pad &nbsp;·&nbsp; drag to orbit';
+}
+
+function poll(){
+  fetch('/state?f='+frames,{cache:'no-store'}).then(r=>r.json()).then(j=>{S=j;
+    if(S.note.seq!==seen){if(seen>=0)react=1;seen=S.note.seq;}
+    drawPad();drawMem();drawState();drawConv();waveform();chrome();
+    if(open)show(open);
+  }).catch(()=>{}).then(()=>setTimeout(poll,500));}
+fit();poll();requestAnimationFrame(frame);
+</script></body></html>
