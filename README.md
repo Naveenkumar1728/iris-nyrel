@@ -29,6 +29,9 @@ Nyrel is the architecture. Iris is the first instance of it.
 
 The design, with its reasons and its open problems: [docs/DESIGN.md](docs/DESIGN.md).
 
+**Demo**
+https://github.com/user-attachments/assets/d5a3f37f-3854-4122-8a51-cedecb664dac
+
 ## Results, including the failures
 
 One question was tested five times: **after being told who made it, does it remember?** Left alone, the
