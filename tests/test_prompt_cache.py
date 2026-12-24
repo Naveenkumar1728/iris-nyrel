@@ -57,6 +57,10 @@ class FakeLlama:
     _is_recurrent = False
     _is_hybrid = False
 
+    def n_ctx(self):
+        """A window no test reaches, as the real model's `n_ctx()` (the edge fix reads it)."""
+        return 10 ** 6
+
     def __init__(self, formatter=render):
         self.formatter = formatter
         self.ctx = object()

@@ -102,6 +102,66 @@ def insert_silences(audio: np.ndarray, cuts, sr: int = config.VOICE_SAMPLE_RATE,
     return np.concatenate(parts).astype(audio.dtype), placements
 
 
+def silent_run(audio: np.ndarray, start: float, end: float, floor_db: float,
+               sr: int = config.VOICE_SAMPLE_RATE) -> tuple[int, int] | None:
+    """S1: the longest stretch of 10 ms windows below `floor_db` (dB re full scale) inside
+    [start, end) samples, as (first sample, end sample); None when there is none. Only real silence
+    is ever lengthened or shortened, never speech."""
+    width = max(1, int(round(0.010 * sr)))
+    a, b = max(0, int(round(start))), min(len(audio), int(round(end)))
+    best, run_start = None, None
+    for w in range(a, b - width + 1, width):
+        level = 20.0 * np.log10(np.sqrt(np.mean(np.square(audio[w:w + width], dtype=np.float64))) + 1e-12)
+        if level < floor_db:
+            run_start = w if run_start is None else run_start
+            if best is None or (w + width - run_start) > (best[1] - best[0]):
+                best = (run_start, w + width)
+        else:
+            run_start = None
+    return best
+
+
+def splice(audio: np.ndarray, edits, sr: int = config.VOICE_SAMPLE_RATE,
+           tau: float = config.VOICE_FADE_SECONDS):
+    """Insert or remove silence at sample positions of `audio`: `edits` is (position, seconds), positive
+    seconds inserted (with `insert_silences`' continuous-depth fades), negative seconds removed, centred on
+    the position (only ever inside a `silent_run`, so no fade is needed). Returns (audio, placements) in
+    the shape `token_marks` reads, a removal's `samples` negative."""
+    if not edits:
+        return audio, []
+    n_fade = int(round(tau * sr))
+    ramp = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, n_fade))
+    gain = np.ones(len(audio))
+    for position, seconds in edits:
+        if seconds <= 0:
+            continue
+        c = int(round(position))
+        depth = 1.0 - np.exp(-seconds / tau)
+        lo = max(0, c - n_fade)
+        gain[lo:c] *= 1.0 - depth * ramp[n_fade - (c - lo):]
+        hi = min(len(audio), c + n_fade)
+        gain[c:hi] *= 1.0 - depth * ramp[::-1][:hi - c]
+    shaped = audio * gain
+    parts, placements, previous, length = [], [], 0, 0
+    for position, seconds in sorted(edits):
+        n = int(round(abs(seconds) * sr))
+        c = int(round(position)) if seconds > 0 else max(previous, int(round(position)) - n // 2)
+        parts.append(shaped[previous:c])
+        length += c - previous
+        if seconds > 0:
+            parts.append(np.zeros(n, dtype=audio.dtype))
+            placements.append({"at_output_sample": length, "samples": n, "seconds": float(seconds),
+                               "fade_depth": float(1.0 - np.exp(-seconds / tau))})
+            length += n
+            previous = c
+        else:
+            n = min(n, len(audio) - c)
+            placements.append({"at_output_sample": length, "samples": -n, "seconds": float(seconds), "fade_depth": 0.0})
+            previous = c + n
+    parts.append(shaped[previous:])
+    return np.concatenate(parts).astype(audio.dtype), placements
+
+
 def schedule(n_ids, is_space, is_punct, word_of, words,
              frame_seconds: float = config.VOICE_FRAME_SECONDS,
              span: float = config.VOICE_PRE_PAUSAL_SPAN):

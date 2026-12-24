@@ -23,6 +23,14 @@ generation, an abort arriving between two would be silently dropped and the next
 clears it once, as a job starts, and a generation refuses to begin while it is set. An abort
 with no job running is discarded when the next job starts.
 
+**The carry snapshot is its own step, after the job that made it due** (LL.6, ruled for production
+2026-12-19). At the D2 exit (and after a restore) the Orchestrator has a predicted carry; once that
+job has completed and been saved, the worker hands it to the backend to pre-compute, while nothing
+waits on it. It never runs while another request is queued, and his words stop it: a `take_turn`
+submitted while it runs aborts it, so Micro-AI #2 keeps its priority. An aborted or failed warm
+leaves no snapshot and changes nothing she is given; both are counted (`carry_aborted`,
+`carry_failures`, `last_carry_error`), never swallowed.
+
 **What this does not decide.** Whether to abort -- turning a continuous speech probability into
 a discrete action -- is not here. See `nyrel.stt.vad`.
 """
@@ -60,6 +68,12 @@ class LLMWorker:
         self._closed = False
         self._busy = threading.Event()
         self.jobs_run = 0
+        self._warming = threading.Event()
+        self.carry_prepared: int | None = None
+        """Tokens the last completed carry snapshot holds (DIAGNOSTIC)."""
+        self.carry_aborted = 0
+        self.carry_failures = 0
+        self.last_carry_error: BaseException | None = None
         self._thread = threading.Thread(target=self._run, name="nyrel-llm-worker", daemon=True)
         self._thread.start()
 
@@ -67,7 +81,10 @@ class LLMWorker:
     def submit(self, method: str, *args: Any, **kwargs: Any) -> Future:
         if method not in ENTRY_POINTS:
             raise ValueError(f"{method!r} is not an Orchestrator entry point; allowed: {sorted(ENTRY_POINTS)}")
-        return self._enqueue(lambda orc: getattr(orc, method)(*args, **kwargs), persists=True)
+        future = self._enqueue(lambda orc: getattr(orc, method)(*args, **kwargs), persists=True)
+        if method == "take_turn" and self._warming.is_set() and getattr(self._backend, "aborts", False):
+            self._backend.abort()               # his words come first: the warm is only a speed-up
+        return future
 
     def query(self, read: Callable[[Any], Any]) -> Future:
         """Read Orchestrator state between jobs, never during one."""
@@ -162,5 +179,34 @@ class LLMWorker:
                         report(f"her save FAILED ({self._state_path}): {type(error).__name__}: "
                                f"{error}. Everything since the last good save exists only in "
                                f"memory until a save succeeds.", level=logging.ERROR)
+                if completed and persists:
+                    self._prepare_carry()
                 self._busy.clear()
                 self.jobs_run += 1
+
+    def _prepare_carry(self) -> None:
+        """LL.6: pre-compute the predicted carry, if one is due and nothing is queued."""
+        prepare = getattr(self._orchestrator, "prepare_carry", None)
+        if prepare is None:
+            return
+        self._warming.set()
+        try:
+            if not self._queue.empty():
+                return                          # a request is waiting: it goes first, the warm waits
+            held = prepare()
+            if held is not None:
+                self.carry_prepared = held
+        except BaseException as error:
+            from nyrel.llm.backend import GenerationAborted
+
+            if isinstance(error, GenerationAborted):
+                self.carry_aborted += 1
+            else:
+                self.carry_failures += 1
+                self.last_carry_error = error
+                from nyrel.runtime.durable import report
+
+                report(f"the carry snapshot failed: {type(error).__name__}: {error}. Nothing she is "
+                       f"given changes; his next words are read without it.", level=logging.WARNING)
+        finally:
+            self._warming.clear()

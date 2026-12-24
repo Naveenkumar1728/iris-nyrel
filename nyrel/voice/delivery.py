@@ -146,6 +146,41 @@ def flat(words: list[Word]) -> list[Word]:
     return [Word(w.text, w.start, w.end, w.surprisal, w.onset_entropy, 1.0, 0.0, 0.0) for w in words]
 
 
+def _in_cube(name: str, value: float) -> float:
+    if not -config.PAD_AXIS_MAX <= value <= config.PAD_AXIS_MAX:
+        raise ValueError(
+            f"{name} {value} outside the readout cube; refused rather than clamped, "
+            f"because a clamped value would voice a scale error as an extreme state")
+    return float(value)
+
+
+def arousal_pace(arousal: float, gain: float | None = None) -> float:
+    """P1 (the lead, 2026-12-14; built 2026-12-19): one duration factor for every sound of the
+    utterance, exp(-gain * arousal). Higher arousal, faster speech. 1.0 exactly at arousal 0 and
+    while the gain is UNSET (None): the strength waits for the sweep and the lead's listening."""
+    gain = config.VOICE_AROUSAL_PACE if gain is None else gain
+    arousal = _in_cube("arousal", arousal)
+    return 1.0 if gain is None else float(np.exp(-gain * arousal))
+
+
+def arousal_range(arousal: float, gain: float | None = None) -> float:
+    """R1: how much Kokoro's own melody moves around its average, exp(gain * arousal) times its
+    own excursion (in log F0, voiced frames only). Higher arousal, livelier. 1.0 at arousal 0 and
+    while the gain is unset."""
+    gain = config.VOICE_AROUSAL_PITCH_RANGE if gain is None else gain
+    arousal = _in_cube("arousal", arousal)
+    return 1.0 if gain is None else float(np.exp(gain * arousal))
+
+
+def pleasure_pause(pleasure: float, gain: float | None = None) -> float:
+    """S1: the factor on the silence Kokoro itself makes at punctuation, exp(-gain * pleasure).
+    The DIRECTION (the gain's sign) is the lead's, by blind listening; nothing here assumes it.
+    1.0 at pleasure 0 and while the gain is unset."""
+    gain = config.VOICE_PLEASURE_PAUSE if gain is None else gain
+    pleasure = _in_cube("pleasure", pleasure)
+    return 1.0 if gain is None else float(np.exp(-gain * pleasure))
+
+
 def dominance_semitones(dominance: float) -> float:
     """Pitch offset for a dominance value. Refused, never clamped, outside the readout cube."""
     if not -config.PAD_AXIS_MAX <= dominance <= config.PAD_AXIS_MAX:

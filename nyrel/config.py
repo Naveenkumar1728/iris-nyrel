@@ -309,6 +309,13 @@ LLAMACPP_N_CTX = 4096
 # num_predict, so this is left as None deliberately rather than by omission.
 LLAMACPP_MAX_TOKENS = None
 
+# The carry's room for her reply (L1; carry ruled for production 2026-12-19). PROVISIONAL, carried
+# over as f5 ran it: f5's harness reply cap, kept by the planning session's delegation (register
+# FB.1). The carry is chosen so that the reply prompt plus this many positions fits the window;
+# when the carry is what fills the window, her reply can use at most this many tokens. Kept FOR NOW
+# by the lead (2026-12-23, register CR.4); still provisional, not measured as production's value.
+CARRY_REPLY_ROOM = 200
+
 # ── what Ollama supplies invisibly, reproduced explicitly ───────────────────
 # From the model's params blob. `create_chat_completion` defaults top_k to 40
 # and stop to [], either of which would change behaviour with no error.
@@ -619,6 +626,24 @@ VOICE_PRE_PAUSAL_SPAN = 1.5
 """PROVISIONAL, UNDERIVED. Phonemes back from a word's end over which pre-pausal
 lengthening decays by a factor of e. Derivation: the same corpus measurement, per
 segment position, which says which segments carry the lengthening."""
+
+VOICE_AROUSAL_PACE: float | None = None
+"""P1 (the lead, 2026-12-14; built 2026-12-19): log-duration change per unit arousal, applied to every
+sound alike (positive: higher arousal, faster). UNSET: no effect until the lead rules a strength after
+the sweep (`artifacts/voice_emotion_2026_12/`) and his blind listening."""
+
+VOICE_AROUSAL_PITCH_RANGE: float | None = None
+"""R1: log-factor on Kokoro's own melodic excursion per unit arousal (positive: higher arousal,
+livelier). Shares the pitch band with dominance (`VOICE_DOMINANCE_SEMITONES`). UNSET, as above."""
+
+VOICE_PLEASURE_PAUSE: float | None = None
+"""S1: log-factor on the silence Kokoro makes at punctuation per unit pleasure. Positive: higher
+pleasure, shorter pauses (my proposal of 2026-12-14); the DIRECTION is the lead's, by blind
+listening. UNSET, as above."""
+
+VOICE_SILENCE_FLOOR_DB: float | None = None
+"""S1: the level below which a stretch at punctuation counts as silence, in dB relative to full
+scale over 10 ms windows. MEASURED from Kokoro's own pads when set; unset, S1 touches nothing."""
 
 VOICE_DOMINANCE_SEMITONES = 7.0
 """Pitch offset at dominance -1, with the opposite offset at +1: higher dominance

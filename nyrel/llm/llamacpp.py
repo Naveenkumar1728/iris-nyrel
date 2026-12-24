@@ -71,6 +71,36 @@ def _common_prefix(a: Sequence[int], b: Sequence[int]) -> int:
     return n
 
 
+class WindowEdge:
+    """THE WINDOW-EDGE FIX (ruled for production 2026-12-19; found in f5, `REPORT_2026-12-17_f5-stops`,
+    explained in step 1 of 2026-12-19). A stopping criterion handed to the library's completion call.
+
+    **The library's bug** (llama-cpp-python 0.3.35, `Llama._create_completion`): while a character
+    is still incomplete (an emoji split over several byte tokens), the loop `continue`s past its
+    reply-cap check. When the cap falls inside such a character, generation runs on past the cap;
+    when the cap is also the window's edge, it evaluates a token one position past the window, and
+    `llama_decode` returns 1 ("no room"). f5 stopped this way three times at life 7.
+
+    **What this does:** it ends generation once the evaluated positions reach the prompt plus the
+    reply cap the library itself computed, which only an overshoot can reach (on the ordinary path
+    the cap ends the loop one evaluation earlier). The reply is then exactly the cap's tokens, as
+    f5's in-memory patch gave, and nothing is evaluated past the window. It uses the library's
+    public stopping hook, so the library's source is not rewritten. `fired` says it acted, so the
+    caller reports the end as the cap's ("length"), not a natural stop."""
+
+    def __init__(self, prompt_tokens: int, max_tokens: int | None, n_ctx: int) -> None:
+        room = n_ctx - prompt_tokens
+        cap = room if max_tokens is None or max_tokens <= 0 else max_tokens
+        self.limit = prompt_tokens + min(cap, room)      # the library's own truncation rule
+        self.fired = False
+
+    def __call__(self, input_ids, logits) -> bool:
+        if len(input_ids) >= self.limit:
+            self.fired = True
+            return True
+        return False
+
+
 def require_prefix_truncation(llama: Any) -> None:
     """Refuse a model whose cache cannot be cut back to a prefix.
 
@@ -101,6 +131,12 @@ class LlamaCppBackend:
 
     traces = True
     """Per-token confidence is read during every generation (`nyrel.llm.confidence`)."""
+
+    # Class defaults as well as instance values, so a backend built around a test double without
+    # `__init__` holds no snapshot rather than failing on a missing attribute.
+    _warm_tokens: list[int] | None = None
+    _warm_state = None
+    last_restore: dict | None = None
 
     last_trace = None
 
@@ -241,6 +277,12 @@ class LlamaCppBackend:
         # How many leading cached positions were evaluated with NO vector. Only
         # these may be reused; positions past them carry some call's vector.
         self._clean = 0
+
+        # LL.6's carry snapshot (ruled for production 2026-12-19): see `warm`.
+        self._warm_tokens: list[int] | None = None
+        self._warm_state = None
+        self.last_restore: dict | None = None
+        """DIAGNOSTIC: how the last reply's prompt met the snapshot. Read by nothing that decides."""
 
         # ── The control-vector path ─────────────────────────────────────────
         import llama_cpp.llama_cpp as binding
@@ -498,6 +540,75 @@ class LlamaCppBackend:
             messages=[{"role": role, "content": text} for role, text in turns]
         ).prompt
 
+    @property
+    def window(self) -> int:
+        """The context window, in tokens: the carry's only limit (L1, D2)."""
+        return int(self._llama.n_ctx())
+
+    # ── LL.6: the carry snapshot (ruled for production 2026-12-19) ──────────
+    # Moved unchanged from f5's harness (`artifacts/memory_2026_10/f4_warm.py`, register LL.6).
+    # The problem it solves: her thinking during idle reuses the one context, so the carried
+    # exchanges are gone from its cache when he speaks again, and a full window takes minutes to
+    # re-read (round 5: a median 425 s). It cannot change what she sees: the prompt is built
+    # exactly as before, `generate_turns` checks the evaluated tokens against it, and the
+    # snapshot's positions are the same tokens computed with no vector, as every reused position
+    # must be. A wrong prediction reuses the common prefix and evaluates the rest, as now.
+
+    def carry_prefix_tokens(self, turns: Sequence[tuple[str, str]]) -> list[int]:
+        """The carried turns' tokens, through the role marker of his next turn: the part of every
+        prompt that follows them which does not depend on his words.
+
+        Rendered WITH his next turn present, because Qwen3's template renders her last turn
+        differently when it ends the conversation (an empty think block before it) than when his
+        turn follows it. His turn's text is left empty and cut away: it is never sent, only
+        tokenized to find the boundary. Refused if the rendering does not end as the template's
+        turn close plus her reply's opening."""
+        if not turns:
+            raise RuntimeError("no carried turns; nothing to pre-compute")
+        tokens = self.turn_tokens(list(turns) + [("user", "")])
+        close = (config.LLAMACPP_EOS_TOKEN + "\n" + self.opener()).encode("utf-8")
+        tail = [int(t) for t in self._llama.tokenize(close, add_bos=False, special=True)]
+        if tokens[-len(tail):] != tail:
+            raise RuntimeError("the rendering does not end with a turn close and her reply's opening; refused")
+        return tokens[:-len(tail)]
+
+    def warm(self, turns: Sequence[tuple[str, str]]) -> int:
+        """Evaluate the predicted carry with no vector and keep a snapshot. Returns the tokens it
+        holds. Abortable like any evaluation: an abort leaves no snapshot."""
+        self._preflight()                                   # no vector may be installed
+        self.forget_warm()
+        prefix = self.carry_prefix_tokens(turns)
+        kept = self._keep(prefix)
+        if kept < len(prefix):
+            try:
+                self._llama.eval(prefix[kept:])
+            except Exception as error:
+                self._reraise_as_abort(error)
+                raise
+        self._clean = len(prefix)
+        self._warm_tokens = list(prefix)
+        self._warm_state = self._llama.save_state()
+        return len(prefix)
+
+    def forget_warm(self) -> None:
+        self._warm_tokens, self._warm_state = None, None
+
+    def _restore(self, turns: Sequence[tuple[str, str]]) -> None:
+        """Load the snapshot when it shares more of this prompt than the live cache may reuse,
+        keeping the live sampling seed (`load_state` would restore the snapshot's)."""
+        self.last_restore = None
+        if self._warm_state is None:
+            return
+        wanted = self.turn_tokens(turns)[:-1]
+        live = min(_common_prefix(self._llama._input_ids, wanted), self._clean)
+        stored = _common_prefix(self._warm_tokens, wanted)
+        if stored > live:
+            seed = self._llama._seed
+            self._llama.load_state(self._warm_state)
+            self._llama._seed = seed                        # the live sampling chain, not the snapshot's
+            self._clean = len(self._warm_tokens)
+        self.last_restore = {"live_reusable": live, "snapshot_shares": stored, "loaded": stored > live}
+
     def generate_turns(
         self,
         turns: Sequence[tuple[str, str]],
@@ -519,6 +630,7 @@ class LlamaCppBackend:
         model's evaluation is checked against them, so what was measured is what ran.
         """
         self._preflight()
+        self._restore(turns)
         buffer = self._vectors.buffer(coordinate) if coordinate is not None else None
         tokens = self.turn_tokens(turns)
         boundary = len(tokens) - 1
@@ -539,6 +651,7 @@ class LlamaCppBackend:
         tap = ConfidenceTap()
         self.last_trace = None
         sampling = {} if self._sampling_seed is None else {"seed": self._sampling_seed}
+        edge = WindowEdge(len(tokens), config.LLAMACPP_MAX_TOKENS, self._llama.n_ctx())
         try:
             completion = self._llama.create_completion(
                 prompt=list(tokens),
@@ -549,6 +662,7 @@ class LlamaCppBackend:
                 stop=list(config.LLAMACPP_STOP),
                 max_tokens=config.LLAMACPP_MAX_TOKENS,
                 logits_processor=[tap],
+                stopping_criteria=edge,     # the library only calls it, as it calls a list of them
                 **sampling,
             )
         except Exception as error:
@@ -562,7 +676,7 @@ class LlamaCppBackend:
             self._clean = self._llama.n_tokens
         reply = completion["choices"][0]["text"] or ""
         generated = [int(t) for t in self._llama.input_ids[len(tokens):self._llama.n_tokens]]
-        if (completion["choices"][0].get("finish_reason") == "stop"
+        if (completion["choices"][0].get("finish_reason") == "stop" and not edge.fired
                 and len(generated) == completion["usage"]["completion_tokens"]):
             self.last_trace = tap.trace(reply, generated, lambda t: self._llama.detokenize([t]))
         if self.last_trace is None:

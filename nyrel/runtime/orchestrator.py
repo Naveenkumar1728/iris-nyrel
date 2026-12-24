@@ -64,6 +64,7 @@ from nyrel.qc.delta import DeltaMeter
 from nyrel.qc.log import DeltaLog, StateTag
 from nyrel.reward.cycle import SelfRewardCycle, TurnReward
 from nyrel.reward.plasticity import EmotionalConsolidation
+from nyrel.runtime import carry as carry_rule
 from nyrel.runtime.durable import dumps_finite, read_save, report, write_durably
 from nyrel.runtime.machine import Event, State, StateMachine
 from nyrel.runtime.reasoner import Reasoned, Reasoner, StubReasoner, Turn
@@ -164,6 +165,17 @@ class Orchestrator:
         self._conversation_start = len(self._substrate)
         """Index of the first item of the current conversation (R3's immediate memory).
         Set when she enters ACTIVE from anywhere but a silence within the same conversation."""
+        # The carry (L1; ruled for production 2026-12-19): chosen at a conversation's first
+        # reply and again whenever it plus the conversation no longer fits (LL.3). Derived from
+        # memory item sequences, never saved: a restart chooses it again from the same items.
+        self._carried: list[Turn] = []
+        self._carried_for: int | None = None
+        self.last_carry: dict | None = None
+        """DIAGNOSTIC: the latest choice's record (`carry.select`), for logs and harnesses. Read
+        by nothing that decides anything."""
+        self._carry_prediction_due = False
+        """Set at the D2 exit (and on restore, which ends any conversation): the next carry can
+        be predicted and pre-computed (LL.6). Taken by `take_carry_prediction`."""
         self._machine = StateMachine()
         self._log = DeltaLog()
         self._meter = DeltaMeter()
@@ -362,6 +374,7 @@ class Orchestrator:
         orchestrator._machine = StateMachine(State.GENESIS if in_genesis else State.IDLE)
         orchestrator._cycle.discard_pending()
         orchestrator._conversation_start = len(substrate)
+        orchestrator._carry_prediction_due = not in_genesis   # a restart ends any conversation
         # Derived views, rebuilt in the order she wrote: during genesis only #3 has ingested
         # (its thoughts); after it, both instances have seen everything.
         if in_genesis:
@@ -524,7 +537,58 @@ class Orchestrator:
         """
         spoken = [item for item in self._substrate.items[self._conversation_start:]
                   if item.origin in (Origin.LEAD, Origin.EAL_CONVERSATIONAL)]
-        return self._turns(spoken) + [Turn(text=utterance, hers=False)]
+        conversation = self._turns(spoken) + [Turn(text=utterance, hers=False)]
+        return self._with_carry(conversation)
+
+    def _carry_window(self):
+        """The reasoner's window test, `(fits(turns, room), count(text))`, or None when its
+        backend cannot measure a prompt in tokens (the stub tier): then nothing is carried,
+        rather than carried without a limit."""
+        window = getattr(self._reasoner, "carry_window", None)
+        return None if window is None else window()
+
+    def _with_carry(self, conversation: list[Turn]) -> list[Turn]:
+        """L1: her earlier exchanges with the lead before this conversation, chosen by rule B
+        (`nyrel.runtime.carry`), then the conversation. Chosen at the conversation's first reply,
+        and chosen again, by the same rule, whenever it plus the conversation no longer fits
+        (LL.3), so the window never drops carried turns by age."""
+        window = self._carry_window()
+        if window is None:
+            return conversation
+        fits, _ = window
+        same = self._carried_for == self._conversation_start
+        if same and fits(list(self._carried) + conversation, 0):
+            return list(self._carried) + conversation
+        candidates = carry_rule.exchanges(self._substrate.items, before=self._conversation_start)
+        kept, record = carry_rule.select(candidates, lambda trial: fits(trial + conversation, 0))
+        self._carried = carry_rule.turns_of(kept)
+        self._carried_for = self._conversation_start
+        record["reason"] = "no longer fits" if same else "conversation starts"
+        self.last_carry = record
+        return list(self._carried) + conversation
+
+    def take_carry_prediction(self) -> list[Turn]:
+        """LL.6: the carry her next conversation will most likely use, once per D2 exit (or
+        restore), for the backend to pre-compute while nothing waits on it. Empty when nothing is
+        due, nothing can be measured, or there is nothing to carry. Taking it clears the flag."""
+        if not self._carry_prediction_due:
+            return []
+        self._carry_prediction_due = False
+        window = self._carry_window()
+        if window is None or self._machine.state is not State.IDLE:
+            return []
+        fits, count = window
+        return carry_rule.predicted(self._substrate.items, fits, count)
+
+    def prepare_carry(self) -> int | None:
+        """LL.6, run by the worker as its own step: the due prediction handed to the reasoner to
+        pre-compute (no vector). Returns the tokens the snapshot holds, or None when nothing was
+        due or the backend keeps no snapshot. Changes nothing she is given (see the backend)."""
+        turns = self.take_carry_prediction()
+        prepare = getattr(self._reasoner, "prepare_carry", None)
+        if not turns or prepare is None:
+            return None
+        return prepare(turns)
 
     def _relevance(self) -> list[float]:
         """D6: every memory's relevance to what was last on her mind (the newest item)."""
@@ -792,6 +856,7 @@ class Orchestrator:
         # silence that ends in the lead speaking again is the same conversation (R3).
         if self._machine.state in (State.GENESIS, State.IDLE):
             self._conversation_start = len(self._substrate)
+            self._carry_prediction_due = False
         if self._machine.can(Event.USER_INPUT):
             self._machine.fire(Event.USER_INPUT)
 
@@ -995,6 +1060,7 @@ class Orchestrator:
         self._close_turn(opening, StateTag.SILENCE_ATTEMPT)
         if settled(self._log, config.CONVERGENCE_K_SILENCE).settled:
             self._machine.fire(Event.ESCALATION_CONVERGED)
+            self._carry_prediction_due = True        # the D2 exit: the exchanges are final (LL.6)
             return True
         return False
 

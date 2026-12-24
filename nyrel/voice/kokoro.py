@@ -70,6 +70,28 @@ class VoiceError(ValueError):
     """A reply the voice layer refuses to speak."""
 
 
+def _widen(f0, factor: float, torch):
+    """R1: scale Kokoro's predicted melody around its own average, in log F0, over the frames it
+    voices; unvoiced frames are left exactly as predicted.
+
+    VOICED (mine, measured 2026-12-19): Kokoro predicts a positive F0 even where nothing is voiced
+    (about -4 to 25 Hz there, against 100 to 285 Hz where it speaks, with almost nothing between). Counting
+    every positive frame pulled the average down and RAISED her pitch as the melody widened (sweep's
+    first run: median 125 -> 283 Hz). So a frame is voiced when it lies above one octave below the
+    median of the positive frames: a rule relative to her own curve, with no Hz number in it. It rests on
+    voiced frames being most of the positive ones (measured: 405 of 450 in the sweep sentence).
+    The rule was mine; approved 2026-12-23 (planning session, delegated: sound-only; register V.10)."""
+    positive = f0[f0 > 0]
+    if positive.numel() == 0:
+        return f0
+    voiced = f0 > positive.median() / 2.0
+    if not bool(voiced.any()):
+        return f0
+    logs = torch.log(torch.where(voiced, f0, torch.ones_like(f0)))
+    centre = logs[voiced].mean()
+    return torch.where(voiced, torch.exp(centre + (logs - centre) * factor), f0)
+
+
 def _phoneme_string(tokens) -> str:
     """Kokoro's own rule for joining token phonemes (KPipeline.tokens_to_ps)."""
     return "".join((t.phonemes or "") + (" " if t.whitespace else "") for t in tokens).strip()
@@ -210,7 +232,7 @@ class KokoroVoice:
 
     # ── the forward pass, with the controls ─────────────────────────────────
     def predict(self, text: str, words=None, dominance: float = 0.0, soft: bool = True,
-                seed: int | None = None) -> dict:
+                seed: int | None = None, arousal: float = 0.0, pleasure: float = 0.0) -> dict:
         """Everything up to the vocoder: sequence, schedule, alignment, F0, energy.
 
         Split from `decode` so a listening experiment can alter the predicted prosody and
@@ -218,6 +240,9 @@ class KokoroVoice:
         """
         torch = self._torch
         semitones = delivery.dominance_semitones(dominance)
+        pace = delivery.arousal_pace(arousal)                # P1: 1.0 while unset
+        spread = delivery.arousal_range(arousal)             # R1: 1.0 while unset
+        pause = delivery.pleasure_pause(pleasure)            # S1: 1.0 while unset
         with torch.no_grad():
             if seed is not None:
                 torch.manual_seed(seed)
@@ -239,15 +264,20 @@ class KokoroVoice:
             mult, extra, pauses = timing.schedule(len(ids), is_space, is_punct, word_of, words)
             frac_ctl = frac.copy()
             frac_ctl[1:-1] = frac[1:-1] * mult + extra       # pads keep the model's own values
+            if pace != 1.0:
+                frac_ctl[1:-1] = frac_ctl[1:-1] * pace       # P1: every sound by the same factor
 
             A = torch.from_numpy(timing.alignment(frac_ctl, soft)).unsqueeze(0)
             en = d.transpose(-1, -2) @ A
             F0_pred, N_pred = m.predictor.F0Ntrain(en, s)
+            if spread != 1.0:
+                F0_pred = _widen(F0_pred, spread, torch)   # R1: her own melody, wider or flatter
             F0_pred = F0_pred * float(2.0 ** (semitones / 12.0))
             asr = m.text_encoder(input_ids, lengths, mask) @ A
         return {"ps": ps, "ids": ids, "is_space": is_space, "is_punct": is_punct, "word_of": word_of,
                 "frac": frac, "frac_ctl": frac_ctl, "mult": mult, "extra": extra, "pauses": pauses,
-                "soft": soft, "semitones": semitones, "asr": asr, "F0": F0_pred, "N": N_pred,
+                "soft": soft, "semitones": semitones, "pace": pace, "spread": spread, "pause": pause,
+                "asr": asr, "F0": F0_pred, "N": N_pred,
                 "style": ref_s[:, :128], "id_token": id_token, "token_end": token_end}
 
     def decode(self, p: dict, return_info: bool = False):
@@ -261,7 +291,20 @@ class KokoroVoice:
             k = slot + 1                                     # +1 for the leading pad id
             at = (bounds[k] + bounds[k + 1]) / 2 if on_space else bounds[k + 1]
             cuts.append((at * samples_per_frame, seconds))
-        audio, placements = timing.insert_silences(audio, cuts)
+        pause, floor = p.get("pause", 1.0), config.VOICE_SILENCE_FLOOR_DB
+        if pause != 1.0 and floor is not None:
+            # S1: the silence Kokoro itself made at each punctuation mark, longer or shorter.
+            for k, punct in enumerate(p["is_punct"]):
+                if not punct:
+                    continue
+                run = timing.silent_run(audio, bounds[k + 1] * samples_per_frame,
+                                        bounds[k + 2] * samples_per_frame, floor)
+                if run is not None:
+                    seconds = (pause - 1.0) * (run[1] - run[0]) / config.VOICE_SAMPLE_RATE
+                    cuts.append(((run[0] + run[1]) / 2, seconds))
+            audio, placements = timing.splice(audio, cuts)
+        else:
+            audio, placements = timing.insert_silences(audio, cuts)
         if not return_info:
             return audio
         return audio, {"phonemes": p["ps"], "n_ids": len(p["ids"]), "frames": int(total),
@@ -273,10 +316,11 @@ class KokoroVoice:
                        "F0": p["F0"].squeeze().numpy(), "N": p["N"].squeeze().numpy()}
 
     def render(self, text: str, words=None, dominance: float = 0.0, soft: bool = True,
-               seed: int | None = None, return_info: bool = False):
-        return self.decode(self.predict(text, words, dominance, soft, seed), return_info)
+               seed: int | None = None, return_info: bool = False, arousal: float = 0.0,
+               pleasure: float = 0.0):
+        return self.decode(self.predict(text, words, dominance, soft, seed, arousal, pleasure), return_info)
 
-    def render_marked(self, text: str, dominance: float = 0.0):
+    def render_marked(self, text: str, dominance: float = 0.0, arousal: float = 0.0, pleasure: float = 0.0):
         """Her voice, and for every token with sound, when it ENDS (seconds) and where it ends in
         `text` — so that when he cuts her off, what she actually said is known exactly
         (`timing.spoken_prefix`; the lead's decision of 2026-10-22).
@@ -286,7 +330,8 @@ class KokoroVoice:
         clean, origin = speakable.without_emphasis(text)
         audio, marks, samples = [], [], 0
         for a, b in self.spoken_pieces(clean):
-            part, info = self.render(clean[a:b], dominance=dominance, return_info=True)
+            part, info = self.render(clean[a:b], dominance=dominance, return_info=True,
+                                     arousal=arousal, pleasure=pleasure)
             for seconds, end in timing.token_marks(info["bounds"], info["samples_per_frame"], info["pauses"],
                                                    info["id_token"], info["token_end"]):
                 marks.append((samples / config.VOICE_SAMPLE_RATE + seconds, origin[a + end]))

@@ -5,6 +5,17 @@ laptop CPU. It is a research prototype by **Naveen Kumar Palani**, built with AI
 
 Nyrel is the architecture. Iris is the first instance of it.
 
+## Demo
+
+The same line answered in different emotional states, each shown as a point in 3D, and what it says when
+asked who made it, with and without its memory (2 min 35 s).
+
+> Reconstructed from a real test run — her words and emotion values are real; waits shortened.
+
+https://github.com/user-attachments/assets/d5a3f37f-3854-4122-8a51-cedecb664dac
+
+No player above? The same video is in this repository: [demo/nyrel_demo.mp4](demo/nyrel_demo.mp4).
+
 ## What it is, and what it is not
 
 - **It replicates functions.** It keeps an emotional state as three numbers, remembers what was said,
@@ -23,14 +34,12 @@ Nyrel is the architecture. Iris is the first instance of it.
 3. **Its reaction is measured.** Before it answers, the system reads the model's own activations to see
    where your sentence moved it on those three axes.
 4. **Nothing in its memory is written by hand.** Memory starts empty and fills from conversation and
-   from its own thoughts.
+   from its own thoughts. In each new conversation it is given its earlier ones, word for word, as far as
+   they fit.
 5. **It thinks while you are quiet,** and stops when its thoughts have settled, measured by how much
    each one changed it.
 
 The design, with its reasons and its open problems: [docs/DESIGN.md](docs/DESIGN.md).
-
-**Demo**
-https://github.com/user-attachments/assets/d5a3f37f-3854-4122-8a51-cedecb664dac
 
 ## Results, including the failures
 
@@ -49,12 +58,36 @@ scored once, and used 10 simulated lives per group.
 With its memory of earlier conversations switched off, the told lives scored 0 in every test.
 
 **Read these with care.** One person wrote all the tellings, the groups are small, and replies were
-capped at 200 tokens. "Memory" here means earlier exchanges placed in front of the model; choosing
-which ones is a test feature, not part of the running system yet. The long-life failure was traced
-partly to that choice. The new rule keeps everything the author said and drops the model's own replies
-first when space runs out. **Its pass has a limit:** the rule was chosen after looking at the failed
-long-life test, and it was tested on that test's tellings, in a new order. It has not yet been tested
-on new tellings.
+capped at 200 tokens. "Memory" here means earlier exchanges placed in front of the model. The long-life
+failure was traced partly to the choice of which ones. The new rule drops the model's own replies first
+when space runs out, and the author's words only after every reply is gone. **Its pass has a limit:** the
+rule was chosen after looking at the failed long-life test, and it was tested on that test's tellings, in
+a new order. It has not yet been tested on new tellings.
+
+### Does the emotion show in the words?
+
+A little, on one axis. In 500 replies to the same 25 lines, the system's pleasure number went with how
+pleasant its words were: **r = 0.21, about 4% of the differences**, too small to notice in a single reply.
+A controlled check on three prompts showed that the steering can push the words that way. The 500 replies
+show only that the two move together, not that one causes the other. **For arousal and dominance the test
+cannot tell**, because the word ratings did not pick up those two even in a controlled check. The word
+ratings are from Warriner, Kuperman and Brysbaert (2013), doi:10.3758/s13428-012-0314-x, and are not
+included here.
+
+## What runs today
+
+This is the current build. It is newer than the code the tests above ran on, in these ways:
+
+- **Memory between conversations.** The rule that passed the last test is now part of the running system.
+  It was checked against that test's recordings: it rebuilds all 95 prompts that could be checked, token
+  for token.
+- **A head start on reading.** After a conversation ends, the system reads its likely memory in advance, so
+  the next reply starts sooner. This changes the waiting time, never what the model is given.
+- **A crash fixed.** A reply that ended in the middle of an emoji, exactly where the model's memory window
+  ends, could stop the system. It now ends cleanly.
+- **An emotional voice, built but not switched on.** Arousal can change pace and melody, and pleasure can
+  change pauses. Their strengths are unset until they are chosen by listening, so for now only pitch
+  follows emotion (dominance).
 
 ### Three real replies
 

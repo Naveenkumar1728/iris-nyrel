@@ -84,6 +84,8 @@ class _Turn:
     to_voice: collections.deque = field(default_factory=collections.deque)   # sentences not yet queued
     ready: list = field(default_factory=list)      # sentences prepared and not yet queued: (start, samples, marks)
     dominance: float = 0.0
+    arousal: float = 0.0               # P1, R1 (no effect while their strengths are unset)
+    pleasure: float = 0.0              # S1 (no effect while its strength is unset)
     failed: bool = False               # a sentence could not be voiced: she stops after the last queued
     voiced_seconds: float = 0.0        # how long the voice queued so far is
     dropped_seconds: float = 0.0       # how much of it was never handed to the device (barge-in)
@@ -239,7 +241,9 @@ class ListeningLoop:
             self._close(turn, "")                          # she said nothing of it
             return
         result = turn.future.result()
-        turn.text, turn.dominance = result.response, float(result.applied.pad.dominance)
+        pad = result.applied.pad
+        turn.text, turn.dominance = result.response, float(pad.dominance)
+        turn.arousal, turn.pleasure = float(pad.arousal), float(pad.pleasure)
         try:
             turn.to_voice.extend(self._sentences(turn.text))
         except Exception as error:
@@ -261,7 +265,7 @@ class ListeningLoop:
         all there are; from then on each is queued behind what is already sounding."""
         start, end = turn.to_voice[0]
         try:
-            samples, marks = self._render(turn.text[start:end], turn.dominance)
+            samples, marks = self._render(turn.text[start:end], turn.dominance, turn.arousal, turn.pleasure)
         except Exception as error:                         # the voice refused (VoiceError) or failed
             self._could_not_voice(turn, error)
             return
@@ -316,11 +320,11 @@ class ListeningLoop:
         played = max(0.0, turn.voiced_seconds - turn.dropped_seconds)
         return timing.spoken_prefix(turn.text, turn.marks, played) if turn.marks else ""
 
-    def _render(self, text: str, dominance: float):
+    def _render(self, text: str, dominance: float, arousal: float = 0.0, pleasure: float = 0.0):
         marked = getattr(self.voice, "render_marked", None)
         if marked is not None:
-            return marked(text, dominance=dominance)
-        return self.voice.render(text, dominance=dominance), None
+            return marked(text, dominance=dominance, arousal=arousal, pleasure=pleasure)
+        return self.voice.render(text, dominance=dominance, arousal=arousal, pleasure=pleasure), None
 
     def _close(self, turn: _Turn, said: str) -> None:
         """Store her reply as far as she said it, and wait for that before the next turn."""

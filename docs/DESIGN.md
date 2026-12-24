@@ -30,7 +30,7 @@ your voice → speech to text → your words
                         emotion: three numbers
                                   │  steers the model's activations
                                   ▼
-   this conversation, in turns → model → reply → voice
+   earlier conversations, then this one, in turns → model → reply → voice
                                   │
                                   ▼
                both sides written to memory, with the emotion
@@ -59,9 +59,11 @@ Every line said or thought is kept, with its emotion, its time, who said it, and
 system. Nothing is filtered out; a memory that mattered little simply weighs little. Matching is by
 meaning and feeling, never by shared words.
 
-A reply sees the current conversation. A memory from an earlier one influences the emotion applied, and
-so the tone. Putting earlier exchanges themselves in front of the model has been tested (see the README)
-but is not part of the running system.
+A reply sees earlier conversations and then the current one, word for word and in the order they happened,
+with nothing added. When they do not all fit, whole replies of the model's own go first, starting with the
+exchanges that rank lowest on two of the system's own measures; the person's words go only when every reply
+is gone. Its private thoughts are never included. Memories also influence the emotion applied, and so the
+tone.
 
 ### Learning
 
@@ -90,8 +92,8 @@ version did not meet its own pre-set test, so in the current system **it watches
 ## Voice
 
 - **Hearing:** Silero detects speech and whisper.cpp writes it down, both locally.
-- **Speaking:** Kokoro. Pitch follows dominance. The design also maps arousal to pace and melody, and
-  pleasure to pauses; that is not built.
+- **Speaking:** Kokoro. Pitch follows dominance. Arousal to pace and melody, and pleasure to pauses, are
+  built, but their strengths are unset, so they have no effect yet.
 - **Interruption:** start talking and it stops. Only the words it had finished saying aloud are
   remembered as said.
 

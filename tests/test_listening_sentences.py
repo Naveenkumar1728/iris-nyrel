@@ -29,7 +29,7 @@ class SentenceVoice(FakeVoice):
             at = end + 1
         return out
 
-    def render_marked(self, text, dominance=0.0):
+    def render_marked(self, text, dominance=0.0, **_):
         if self.fail_on and self.fail_on in text:
             raise ValueError("this sentence failed")
         for key, action in self.during.items():

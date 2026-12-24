@@ -51,6 +51,35 @@ class TurnReasoner:
     def refusals_by_kind(self) -> dict[str, int]:
         return dict(self._refusals)
 
+    def carry_window(self):
+        """The carry's window test (L1, ruled for production 2026-12-19), in the backend's own
+        tokens: `fits(turns, room)` says whether the whole reply prompt plus `room` more tokens
+        still leaves her reply `config.CARRY_REPLY_ROOM` positions inside the context window;
+        `count(text)` is the token count of one turn of the lead's holding `text` (LL.6's room
+        for his next words, a number, never text). None when the backend cannot measure a
+        prompt (no `turn_tokens` or no `window`): the orchestrator then carries nothing."""
+        tokens = getattr(self._backend, "turn_tokens", None)
+        window = getattr(self._backend, "window", None)
+        if tokens is None or window is None:
+            return None
+
+        def fits(turns: Sequence[Turn], room: int) -> bool:
+            rendered = [(ROLE[turn.hers], turn.text) for turn in turns]
+            return len(tokens(rendered)) + room + config.CARRY_REPLY_ROOM <= window
+
+        def count(text: str) -> int:
+            return len(tokens([(ROLE[False], text)]))
+
+        return fits, count
+
+    def prepare_carry(self, turns: Sequence[Turn]) -> int | None:
+        """LL.6: hand the predicted carry to the backend to pre-compute and keep (no vector).
+        Returns the tokens it holds, or None when the backend keeps no snapshot."""
+        warm = getattr(self._backend, "warm", None)
+        if warm is None or not turns:
+            return None
+        return warm([(ROLE[turn.hers], turn.text) for turn in turns])
+
     def reply(self, conversation: Sequence[Turn], coordinate: PADCoordinate) -> Reasoned:
         return self._next(conversation, coordinate)
 

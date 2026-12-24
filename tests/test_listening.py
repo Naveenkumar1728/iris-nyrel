@@ -163,10 +163,11 @@ class FakeVoice:
     def __init__(self, refuse=False):
         self.rendered, self.refuse = [], refuse
 
-    def render_marked(self, text, dominance=0.0):
+    def render_marked(self, text, dominance=0.0, arousal=0.0, pleasure=0.0):
         if self.refuse:
             raise ValueError("no pronunciation for ['Skyscanner']")
         self.rendered.append((text, dominance))
+        self.axes = getattr(self, "axes", []) + [(arousal, pleasure)]
         marks, at, end = [], 0.0, 0
         for word in text.split(" "):
             end = text.index(word, end) + len(word)
@@ -196,8 +197,10 @@ class FakePlayback:
         return self.remaining
 
 
-def result(text="a reply", dominance=0.25):
-    return SimpleNamespace(response=text, applied=SimpleNamespace(pad=SimpleNamespace(dominance=dominance)))
+def result(text="a reply", dominance=0.25, arousal=0.31, pleasure=-0.22):
+    """Every axis set, and never to a default (a field fixtures never vary hides its bugs)."""
+    return SimpleNamespace(response=text, applied=SimpleNamespace(
+        pad=SimpleNamespace(dominance=dominance, arousal=arousal, pleasure=pleasure)))
 
 
 def blocks(pattern):
@@ -273,6 +276,14 @@ def test_her_reply_is_rendered_with_her_dominance_and_played():
     lp.poll()
     assert parts["voice"].rendered == [("a reply", 0.25)]
     assert parts["playback"].played
+
+
+def test_her_arousal_and_pleasure_reach_the_voice():
+    lp, parts = loop()
+    feed(lp, "..sss" + "." * 6)
+    parts["worker"].futures[0].set_result(result("a reply", 0.25, arousal=0.43, pleasure=-0.18))
+    lp.poll()
+    assert parts["voice"].axes == [(0.43, -0.18)]
 
 
 def test_barge_in_while_she_is_generating_aborts_and_his_new_words_become_the_next_turn():
